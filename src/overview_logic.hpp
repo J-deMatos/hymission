@@ -213,6 +213,10 @@ struct WorkspaceSwipeProgress {
 [[nodiscard]] std::optional<std::size_t> resolveSpatialPickPrimary(const SpatialPickMap& map, std::size_t primaryKeyIndex);
 [[nodiscard]] std::optional<std::size_t> resolveSpatialPickChord(const SpatialPickMap& map, std::size_t primaryKeyIndex, std::size_t secondaryKeyIndex);
 [[nodiscard]] std::optional<ToggleArguments> parseToggleArguments(std::string_view value);
+// Compact preview title: drops a trailing " - <App>" segment that names the
+// window's app (matched against appId, case-insensitively), and for code
+// editors (VSCodium/Code) keeps only the project segment before the app name.
+[[nodiscard]] std::string                shortWindowTitle(std::string_view title, std::string_view appId);
 [[nodiscard]] std::optional<std::string>     legacyFullscreenDispatcherArguments(std::string_view mode, std::string_view action);
 [[nodiscard]] Rect                       lerpRect(const Rect& from, const Rect& to, double t);
 [[nodiscard]] Rect                       gestureIncomingWorkspaceEndpoint(const Rect& live, double renderOffsetX, double renderOffsetY);

@@ -280,6 +280,64 @@ class OverviewShadowPassElement final : public IPassElement {
     std::optional<CBox> m_shadowClip;
 };
 
+// show_window_titles: one window's title, queued right after that window's
+// border so it is layered with the window rather than above every preview.
+class OverviewTitlePassElement final : public IPassElement {
+  public:
+    OverviewTitlePassElement(OverviewController* controller, const PHLWINDOW& window, const PHLMONITOR& monitor) :
+        m_controller(controller), m_window(window), m_monitor(monitor) {
+    }
+
+    std::vector<UP<IPassElement>> draw(Render::CRenderContext& ctx) override {
+        RenderContextScope contextScope{ctx};
+        const auto renderMonitor = renderContext().m_data.pMonitor.lock();
+        const auto window = m_window.lock();
+        if (!m_controller || !window || !renderMonitor || renderMonitor != m_monitor.lock())
+            return {};
+
+        m_controller->renderWindowTitleInPass(window, renderMonitor);
+        return {};
+    }
+
+    bool needsLiveBlur(Render::CRenderContext& ctx) override {
+        return false;
+    }
+
+    bool needsPrecomputeBlur(Render::CRenderContext& ctx) override {
+        return false;
+    }
+
+    // The title lies outside the window's box; never let pass simplification drop it.
+    bool undiscardable(Render::CRenderContext& ctx) override {
+        return true;
+    }
+
+    std::optional<CBox> boundingBox(Render::CRenderContext& ctx) override {
+        const auto monitor = m_monitor.lock();
+        if (!monitor)
+            return std::nullopt;
+
+        return CBox{{}, monitor->m_size};
+    }
+
+    CRegion opaqueRegion(Render::CRenderContext& ctx) override {
+        return {};
+    }
+
+    const char* passName() override {
+        return "OverviewTitlePassElement";
+    }
+
+    ePassElementType type() override {
+        return EK_CUSTOM;
+    }
+
+  private:
+    OverviewController* m_controller = nullptr;
+    PHLWINDOWREF        m_window;
+    PHLMONITORREF       m_monitor;
+};
+
 namespace {
 
 constexpr double OPEN_DURATION_MS = 180.0;
@@ -3036,6 +3094,7 @@ void OverviewController::renderStage(eRenderStage stage) {
         flushQueuedSelectionRetargetDuringOverview();
         flushQueuedRealFocusDuringOverview();
         renderBackdrop();
+        renderPreviewsBelow(monitor);
     } else if (stage == RENDER_POST_WINDOWS) {
         scheduleHiddenStripLayerProxyRefresh();
         if (m_deactivatePending) {
@@ -3434,6 +3493,7 @@ bool OverviewController::handleMouseButton(const IPointer::SButtonEvent& event) 
         if (m_pressedWindowIndex && *m_pressedWindowIndex < m_state.windows.size()) {
             m_state.selectedIndex = m_pressedWindowIndex;
             clearStripWindowDragState();
+            m_revealHiddenSpecialOnExit = (static_cast<uint32_t>(g_pInputManager->getModsFromAllKBs()) & static_cast<uint32_t>(Input::HL_MODIFIER_SHIFT)) != 0;
             activateSelection();
             return true;
         }
@@ -3645,6 +3705,7 @@ void OverviewController::handleKeyboard(const IKeyboard::SKeyEvent& event, Event
             break;
         case XKB_KEY_Return:
         case XKB_KEY_KP_Enter:
+            m_revealHiddenSpecialOnExit = (static_cast<uint32_t>(keyboard->getModifiers()) & static_cast<uint32_t>(Input::HL_MODIFIER_SHIFT)) != 0;
             activateSelection();
             break;
         case XKB_KEY_Left:
@@ -3865,6 +3926,7 @@ int OverviewController::handleSearchInputFd(uint32_t mask) {
             (void)moveSelectionCircular(payload == "-1" ? -1 : 1, "search-input");
             break;
         case 'A':
+            m_revealHiddenSpecialOnExit = payload == "shift";
             activateSelection();
             break;
         case 'E':
@@ -4191,7 +4253,13 @@ bool OverviewController::shouldRenderWindowHook(const PHLWINDOW& window, const P
     if (m_dropAnimation && m_dropAnimation->texture && !m_stripPreviewContext.active && m_dropAnimation->window == window)
         return false;
 
-    if (isVisible() && window && monitor && ownsMonitor(monitor) && shouldApplyOverviewTransform(window) && previewMonitorForWindow(window) == monitor) {
+    // Previews of workspaces that are not on screen are drawn beneath the
+    // visible ones by renderPreviewsBelow(); keep them out of Hyprland's own
+    // passes, which would draw them in list order or (special) on top.
+    if (!m_drawingPreviewsBelow && drawsPreviewBelow(window))
+        return false;
+
+    if (isVisible() && window && monitor && ownsMonitor(monitor) && shouldApplyOverviewTransform(window) && previewDrawnOnMonitor(window, monitor)) {
         if (debugLogsEnabled()) {
             std::ostringstream out;
             out << "[hymission] shouldRenderWindow override " << debugWindowLabel(window) << " monitor=" << monitor->m_name;
@@ -4199,6 +4267,22 @@ bool OverviewController::shouldRenderWindowHook(const PHLWINDOW& window, const P
         }
         return true;
     }
+
+    // Spread previews are drawn on another monitor than their workspace's. The
+    // home monitor force-renders that workspace during overview, so without
+    // this the window would also appear there at desktop geometry.
+    if (isVisible() && m_state.collectionPolicy.requestedScope == ScopeOverride::Spread && window && monitor && ownsMonitor(monitor) &&
+        shouldApplyOverviewTransform(window)) {
+        if (previewMonitorForWindow(window) && !previewDrawnOnMonitor(window, monitor))
+            return false;
+    }
+
+    // Gather leaves the other monitors out of the overview, but their hidden
+    // workspaces are still force-rendered for the previews; keep those hidden
+    // there so only the monitor's real desktop shows.
+    if (isVisible() && m_state.collectionPolicy.requestedScope == ScopeOverride::Gather && window && monitor && !ownsMonitor(monitor) && !activeWorkspace &&
+        hasManagedWindow(window))
+        return false;
 
     if (isVisible() && niriModeEnabled() && window && monitor && ownsMonitor(monitor) && !hasManagedWindow(window) && window->onSpecialWorkspace() &&
         isFloatingOverviewWindow(window)) {
@@ -4497,12 +4581,13 @@ void OverviewController::borderDrawHook(void* borderDecorationThisptr, const PHL
 
     const auto window = renderContext().m_data.currentWindow.lock();
     if (nativeWindowRenderActive() || !window || !monitor || !isVisible() || !ownsMonitor(monitor) || !shouldApplyOverviewTransform(window) ||
-        previewMonitorForWindow(window) != monitor) {
+        !previewDrawnOnMonitor(window, monitor)) {
         m_borderDrawOriginal(borderDecorationThisptr, renderContext(), monitor, alpha, presentation);
         return;
     }
 
     renderOverviewBorderForWindow(window, monitor, alpha);
+    (void)queueWindowTitlePass(window, monitor);
 }
 
 // Viewflow restores currentWindow inside its deferred custom pass. Transform
@@ -4542,7 +4627,7 @@ void OverviewController::shadowDrawHook(void* shadowDecorationThisptr, const PHL
 
     const auto window = renderContext().m_data.currentWindow.lock();
     if (nativeWindowRenderActive() || !window || !monitor || !isVisible() || !ownsMonitor(monitor) || !shouldApplyOverviewTransform(window) ||
-        previewMonitorForWindow(window) != monitor) {
+        !previewDrawnOnMonitor(window, monitor)) {
         m_shadowDrawOriginal(shadowDecorationThisptr, renderContext(), monitor, alpha, presentation);
         return;
     }
@@ -4581,7 +4666,7 @@ void OverviewController::calculateUVForSurfaceHook(const PHLWINDOW& window, SP<C
     Vector2D adjustedProjSizeUnscaled = projSizeUnscaled;
     bool     adjusted = false;
 
-    if (isVisible() && window && surface && monitor && ownsMonitor(monitor) && shouldApplyOverviewTransform(window) && previewMonitorForWindow(window) == monitor &&
+    if (isVisible() && window && surface && monitor && ownsMonitor(monitor) && shouldApplyOverviewTransform(window) && previewDrawnOnMonitor(window, monitor) &&
         !window->backend().isX11()) {
         const auto expected = expectedSurfaceSizeForUV(window, surface, monitor, main);
         if (expected && (projSize.x + 1.0 < expected->x || projSize.y + 1.0 < expected->y)) {
@@ -4624,7 +4709,7 @@ void OverviewController::rendererDrawElementHook(void* rendererThisptr, WP<IPass
     auto* renderData = surfaceRenderDataMutable(element.get());
     auto  monitor = renderData ? renderData->pMonitor.lock() : PHLMONITOR{};
     if (!nativeWindowRenderActive() && renderData && renderData->pWindow && monitor && isVisible() && ownsMonitor(monitor) &&
-        shouldApplyOverviewTransform(renderData->pWindow) && previewMonitorForWindow(renderData->pWindow) == monitor) {
+        shouldApplyOverviewTransform(renderData->pWindow) && previewDrawnOnMonitor(renderData->pWindow, monitor)) {
         const float savedAlpha = renderData->alpha;
         const float savedFadeAlpha = renderData->fadeAlpha;
         renderData->alpha = managedPreviewAlphaFor(renderData->pWindow, savedAlpha);
@@ -5006,7 +5091,7 @@ bool OverviewController::surfaceNeedsLiveBlurHook(void* surfacePassThisptr) {
     auto* renderData = surfaceRenderDataMutable(surfacePassThisptr);
     auto  monitor = renderData ? renderData->pMonitor.lock() : PHLMONITOR{};
     if (!renderData || !renderData->pWindow || !monitor || !isVisible() || !ownsMonitor(monitor) || !shouldApplyOverviewTransform(renderData->pWindow) ||
-        previewMonitorForWindow(renderData->pWindow) != monitor)
+        !previewDrawnOnMonitor(renderData->pWindow, monitor))
         return m_surfaceNeedsLiveBlurOriginal(surfacePassThisptr, renderContext());
 
     SurfaceRenderDataSnapshot snapshot;
@@ -5030,7 +5115,7 @@ bool OverviewController::surfaceNeedsPrecomputeBlurHook(void* surfacePassThisptr
     auto* renderData = surfaceRenderDataMutable(surfacePassThisptr);
     auto  monitor = renderData ? renderData->pMonitor.lock() : PHLMONITOR{};
     if (!renderData || !renderData->pWindow || !monitor || !isVisible() || !ownsMonitor(monitor) || !shouldApplyOverviewTransform(renderData->pWindow) ||
-        previewMonitorForWindow(renderData->pWindow) != monitor)
+        !previewDrawnOnMonitor(renderData->pWindow, monitor))
         return m_surfaceNeedsPrecomputeBlurOriginal(surfacePassThisptr, renderContext());
 
     SurfaceRenderDataSnapshot snapshot;
@@ -5187,6 +5272,8 @@ LayoutConfig OverviewController::layoutConfigForState(const State& state) const 
 
     switch (state.collectionPolicy.requestedScope) {
         case ScopeOverride::ForceAll:
+        case ScopeOverride::Spread:
+        case ScopeOverride::Gather:
             applyEngineOverride("plugin:hymission:layout_engine_forceall", "plugin:hymission:layout_engine_all");
             break;
         case ScopeOverride::OnlyCurrentWorkspace:
@@ -5215,20 +5302,25 @@ OverviewController::CollectionPolicy OverviewController::loadCollectionPolicy(Sc
         };
     }
 
-    if (requestedScope == ScopeOverride::ForceAll) {
+    const bool hiddenSpecial = getConfigInt(m_handle, "plugin:hymission:include_hidden_special", 0) != 0;
+    if (requestedScope == ScopeOverride::ForceAll || requestedScope == ScopeOverride::Spread || requestedScope == ScopeOverride::Gather) {
         return {
             .requestedScope = requestedScope,
             .onlyActiveWorkspace = false,
             .onlyActiveMonitor = false,
             .includeSpecial = true,
+            .includeHiddenSpecial = hiddenSpecial,
         };
     }
 
+    const bool onlyActiveWorkspace = getConfigInt(m_handle, "plugin:hymission:only_active_workspace", 0) != 0;
+    const bool includeSpecial = getConfigInt(m_handle, "plugin:hymission:show_special", 0) != 0;
     return {
         .requestedScope = requestedScope,
-        .onlyActiveWorkspace = getConfigInt(m_handle, "plugin:hymission:only_active_workspace", 0) != 0,
+        .onlyActiveWorkspace = onlyActiveWorkspace,
         .onlyActiveMonitor = getConfigInt(m_handle, "plugin:hymission:only_active_monitor", 0) != 0,
-        .includeSpecial = getConfigInt(m_handle, "plugin:hymission:show_special", 0) != 0,
+        .includeSpecial = includeSpecial,
+        .includeHiddenSpecial = includeSpecial && !onlyActiveWorkspace && hiddenSpecial,
     };
 }
 
@@ -5241,9 +5333,264 @@ std::optional<OverviewController::ScopeOverride> OverviewController::parseScopeO
         return ScopeOverride::OnlyCurrentWorkspace;
     if (trimmed == "forceall" || trimmed == "all")
         return ScopeOverride::ForceAll;
+    if (trimmed == "spread")
+        return ScopeOverride::Spread;
+    if (trimmed == "gather")
+        return ScopeOverride::Gather;
 
     error = "invalid overview scope: " + trimmed;
     return std::nullopt;
+}
+
+OverviewController::ScopeOverride OverviewController::recommandCompactScope() const {
+    // The compact (reverse-direction) side of a `recommand` gesture.
+    const std::string value = asciiLowerCopy(trimCopy(getConfigString(m_handle, "plugin:hymission:recommand_compact_scope", "onlycurrentworkspace")));
+    if (value == "spread")
+        return ScopeOverride::Spread;
+    if (value == "gather")
+        return ScopeOverride::Gather;
+    return ScopeOverride::OnlyCurrentWorkspace;
+}
+
+// Spread scope: move whole workspaces between participating monitors so the
+// overview uses every screen. Gather scope instead moves every workspace onto
+// the owner monitor (see the early assignment below). Each monitor's visible workspaces and pinned
+// windows stay home; the rest is assigned greedily (largest workspace first) to
+// the monitor with the lowest window load per unit of screen area, preferring
+// the workspace's own monitor on ties. Layout anchors are rescaled into the
+// destination monitor so relative placement survives the move.
+// group_by_workspace: the layout engines take their reading order from the
+// windows' real positions, and every workspace fills the same screen, so
+// previews of different workspaces end up interleaved. Shift each workspace's
+// layout anchors onto its own diagonal step (by workspace id, special
+// workspaces last): rows and the order inside a row then follow the workspace
+// order, and each workspace keeps its own arrangement. The anchors only steer
+// the layout; animations use the real geometry.
+void OverviewController::orderLayoutInputsByWorkspace(const State& state, std::unordered_map<MONITORID, std::vector<WindowInput>>& inputsByMonitor) const {
+    const auto workspaceOf = [&](const WindowInput& input) -> PHLWORKSPACE {
+        if (input.index >= state.windows.size() || !state.windows[input.index].window)
+            return {};
+        return state.windows[input.index].window->m_workspace;
+    };
+
+    for (auto& [monitorId, inputs] : inputsByMonitor) {
+        std::vector<PHLWORKSPACE> workspaces;
+        double                    minX = std::numeric_limits<double>::infinity(), minY = minX, maxX = -minX, maxY = -minX;
+        for (const auto& input : inputs) {
+            const auto workspace = workspaceOf(input);
+            if (std::ranges::find(workspaces, workspace) == workspaces.end())
+                workspaces.push_back(workspace);
+            minX = std::min(minX, input.natural.x);
+            minY = std::min(minY, input.natural.y);
+            maxX = std::max(maxX, input.natural.x + input.natural.width);
+            maxY = std::max(maxY, input.natural.y + input.natural.height);
+        }
+        if (workspaces.size() < 2)
+            continue;
+
+        std::ranges::stable_sort(workspaces, [](const PHLWORKSPACE& lhs, const PHLWORKSPACE& rhs) {
+            if (!lhs || !rhs)
+                return static_cast<bool>(lhs) && !static_cast<bool>(rhs);
+            const bool lhsSpecial = lhs->type() == Workspace::eWorkspaceType::SPECIAL;
+            const bool rhsSpecial = rhs->type() == Workspace::eWorkspaceType::SPECIAL;
+            if (lhsSpecial != rhsSpecial)
+                return !lhsSpecial;
+            return workspaceKey(lhs) < workspaceKey(rhs);
+        });
+
+        // Twice the content extent: steps never overlap, so no two workspaces
+        // share a band or a column.
+        const double stepX = 2.0 * std::max(1.0, maxX - minX);
+        const double stepY = 2.0 * std::max(1.0, maxY - minY);
+        for (auto& input : inputs) {
+            const auto rank = static_cast<double>(std::distance(workspaces.begin(), std::ranges::find(workspaces, workspaceOf(input))));
+            input.natural.x += rank * stepX;
+            input.natural.y += rank * stepY;
+        }
+    }
+}
+
+// On a special workspace (the scratchpad) that is still hidden: not yet
+// revealed by a Shift-pick nor moved out by a plain pick.
+static bool stillHiddenSpecial(const PHLWINDOW& window) {
+    if (!window || !window->onSpecialWorkspace() || !window->m_workspace)
+        return false;
+    const auto monitor = window->m_workspace->m_monitor.lock();
+    return !monitor || monitor->m_activeSpecialWorkspace != window->m_workspace;
+}
+
+// Previews whose workspace is not on screen (hidden regular workspaces and the
+// hidden scratchpad alike), drawn beneath the windows of the visible
+// workspaces so those stay on top while they move. Hyprland renders windows in
+// its own list order and special workspaces after everything, so
+// renderPreviewsBelow() draws these first and the native passes skip them.
+bool OverviewController::drawsPreviewBelow(const PHLWINDOW& window) const {
+    if (!isVisible() || !window || m_stripPreviewContext.active || m_stripSnapshotRenderDepth > 0)
+        return false;
+    const auto* managed = managedWindowFor(window);
+    if (!managed)
+        return false;
+    // Recomputed at close: a picked window flies home natively, on top.
+    return managed->fadeInPlace || (managed->hiddenSpecial && stillHiddenSpecial(window));
+}
+
+void OverviewController::renderPreviewsBelow(const PHLMONITOR& monitor) {
+    using RenderWindowFn = void (*)(Render::IHyprRenderer*, Render::CRenderContext&, PHLWINDOW, PHLMONITOR, const Render::SWindowRenderPresentation&, const Time::steady_tp&, bool,
+                                    Render::eRenderPassMode, bool, bool);
+    static RenderWindowFn renderWindowFn = nullptr;
+    static bool           renderWindowResolved = false;
+    if (!renderWindowResolved) {
+        renderWindowResolved = true;
+        renderWindowFn = reinterpret_cast<RenderWindowFn>(findFunction("renderWindow", "IHyprRenderer::renderWindow"));
+        if (!renderWindowFn)
+            debugLog("[hymission] failed to resolve IHyprRenderer::renderWindow; hidden-workspace previews keep the native order");
+    }
+    if (!renderWindowFn || !g_pHyprRenderer)
+        return;
+
+    const auto now = Time::steadyNow();
+    m_drawingPreviewsBelow = true;
+    Hyprutils::Utils::CScopeGuard reset{[this] { m_drawingPreviewsBelow = false; }};
+    // Tiled first, then floating, like Hyprland's own window pass.
+    for (const bool floating : {false, true}) {
+        for (const auto& managed : m_state.windows) {
+            const auto window = managed.window;
+            if (!window || !window->mapped() || window->isHidden() || window->isFloating() != floating || !drawsPreviewBelow(window))
+                continue;
+            if (!shouldRenderWindowHook(window, monitor))
+                continue;
+            renderWindowFn(g_pHyprRenderer.get(), renderContext(), window, monitor, window->presentation().renderPresentation(), now, true, Render::RENDER_PASS_ALL, false,
+                           false);
+        }
+    }
+}
+
+bool OverviewController::offscreenFadeEnabled() const {
+    return asciiLowerCopy(getConfigString(m_handle, "plugin:hymission:offscreen_animation", "slide")) == "fade";
+}
+
+void OverviewController::spreadWorkspacesAcrossMonitors(State& state, std::unordered_map<MONITORID, std::vector<WindowInput>>& inputsByMonitor) const {
+    std::vector<PHLMONITOR> monitors;
+    for (const auto& monitor : state.participatingMonitors) {
+        if (monitor && monitor->m_size.x > 0 && monitor->m_size.y > 0)
+            monitors.push_back(monitor);
+    }
+    if (monitors.size() < 2)
+        return;
+
+    struct Bucket {
+        PHLWORKSPACE             workspace;
+        PHLMONITOR               home;
+        std::vector<WindowInput> inputs;
+        bool                     stayHome = false;
+        bool                     pinned = false;
+        PHLMONITOR               destination;
+    };
+    // Visit inputs in participating-monitor order (then any other key) so the
+    // assignment is deterministic; unordered_map iteration order is not.
+    std::vector<MONITORID> inputKeys;
+    for (const auto& participating : state.participatingMonitors) {
+        if (participating && inputsByMonitor.contains(participating->m_id) && std::ranges::find(inputKeys, participating->m_id) == inputKeys.end())
+            inputKeys.push_back(participating->m_id);
+    }
+    for (const auto& [monitorId, inputs] : inputsByMonitor) {
+        if (std::ranges::find(inputKeys, monitorId) == inputKeys.end())
+            inputKeys.push_back(monitorId);
+    }
+
+    std::vector<Bucket> buckets;
+    for (const auto key : inputKeys) {
+        for (auto& input : inputsByMonitor[key]) {
+            if (input.index >= state.windows.size())
+                continue;
+            const auto& managed = state.windows[input.index];
+            const auto  workspace = managed.window ? managed.window->m_workspace : PHLWORKSPACE{};
+            auto        bucket = std::ranges::find_if(buckets, [&](const Bucket& candidate) { return candidate.workspace == workspace && candidate.home == managed.targetMonitor; });
+            if (bucket == buckets.end()) {
+                buckets.push_back({.workspace = workspace, .home = managed.targetMonitor});
+                bucket = std::prev(buckets.end());
+            }
+            const auto& home = managed.targetMonitor;
+            if (managed.isPinned || !workspace || !home || !containsHandle(monitors, home))
+                bucket->pinned = true;
+            if (bucket->pinned || home->m_activeWorkspace == workspace || home->m_activeSpecialWorkspace == workspace)
+                bucket->stayHome = true;
+            bucket->inputs.push_back(input);
+        }
+    }
+
+    const bool gather = state.collectionPolicy.requestedScope == ScopeOverride::Gather;
+    if (gather) {
+        // Every workspace, visible ones included, goes to the monitor the
+        // overview opened on. Pinned windows stay with their monitor.
+        if (!state.ownerMonitor || !containsHandle(monitors, state.ownerMonitor))
+            return;
+        for (auto& bucket : buckets)
+            bucket.destination = bucket.pinned ? bucket.home : state.ownerMonitor;
+    }
+
+    std::unordered_map<MONITORID, double> load;
+    const auto area = [](const PHLMONITOR& monitor) { return monitor->m_size.x * monitor->m_size.y; };
+    for (auto& bucket : buckets) {
+        if (gather || !bucket.stayHome)
+            continue;
+        bucket.destination = bucket.home;
+        if (bucket.home)
+            load[bucket.home->m_id] += static_cast<double>(bucket.inputs.size());
+    }
+
+    std::vector<Bucket*> movable;
+    for (auto& bucket : buckets) {
+        if (!gather && !bucket.stayHome)
+            movable.push_back(&bucket);
+    }
+    std::ranges::stable_sort(movable, [](const Bucket* lhs, const Bucket* rhs) { return lhs->inputs.size() > rhs->inputs.size(); });
+    for (auto* bucket : movable) {
+        PHLMONITOR best;
+        double     bestScore = 0.0;
+        for (const auto& monitor : monitors) {
+            const double score = (load[monitor->m_id] + static_cast<double>(bucket->inputs.size())) / area(monitor);
+            if (!best || score < bestScore - 1e-12 || (std::abs(score - bestScore) <= 1e-12 && monitor == bucket->home)) {
+                best = monitor;
+                bestScore = score;
+            }
+        }
+        bucket->destination = best;
+        load[best->m_id] += static_cast<double>(bucket->inputs.size());
+    }
+
+    inputsByMonitor.clear();
+    for (auto& bucket : buckets) {
+        const auto& source = bucket.home;
+        const auto& destination = bucket.destination ? bucket.destination : bucket.home;
+        if (!destination)
+            continue;
+        const bool   moved = source && destination != source;
+        const double scaleX = moved ? destination->m_size.x / source->m_size.x : 1.0;
+        const double scaleY = moved ? destination->m_size.y / source->m_size.y : 1.0;
+        const double sizeScale = std::min({scaleX, scaleY, 1.0});
+        for (auto input : bucket.inputs) {
+            if (moved) {
+                input.natural.x *= scaleX;
+                input.natural.y *= scaleY;
+                input.natural.width *= sizeScale;
+                input.natural.height *= sizeScale;
+                state.windows[input.index].targetMonitor = destination;
+            }
+            inputsByMonitor[destination->m_id].push_back(std::move(input));
+        }
+    }
+    for (auto& [monitorId, inputs] : inputsByMonitor)
+        std::ranges::sort(inputs, {}, &WindowInput::index);
+
+    if (debugLogsEnabled()) {
+        std::ostringstream out;
+        out << "[hymission] spread workspaces:";
+        for (const auto& bucket : buckets)
+            out << " " << (bucket.workspace ? bucket.workspace->displayName() : "?") << "(" << bucket.inputs.size() << ")"
+                << (bucket.home ? bucket.home->m_name : "?") << "->" << (bucket.destination ? bucket.destination->m_name : "?");
+        debugLog(out.str());
+    }
 }
 
 bool OverviewController::expandSelectedWindowEnabled() const {
@@ -5370,6 +5717,10 @@ bool OverviewController::barSingleMissionControlEnabled() const {
 
 bool OverviewController::showFocusIndicatorEnabled() const {
     return getConfigInt(m_handle, "plugin:hymission:show_focus_indicator", 0) != 0;
+}
+
+bool OverviewController::showWindowTitlesEnabled() const {
+    return getConfigInt(m_handle, "plugin:hymission:show_window_titles", 0) != 0;
 }
 
 bool OverviewController::vimKeysEnabled() const {
@@ -6269,7 +6620,7 @@ bool OverviewController::beginTrackpadGesture(bool openOnly, ScopeOverride reque
             return false;
 
         const bool currentlyVisible = isVisible();
-        ScopeOverride compactScope = ScopeOverride::OnlyCurrentWorkspace;
+        ScopeOverride compactScope = recommandCompactScope();
         ScopeOverride initialScope = ScopeOverride::Default;
         double       initialSignedProgress = 0.0;
         bool         gestureOpening = true;
@@ -6508,6 +6859,12 @@ void OverviewController::updateTrackpadGesture(const IPointer::SSwipeUpdateEvent
             switch (m_gestureSession.requestedScope) {
                 case ScopeOverride::ForceAll:
                     out << "forceall";
+                    break;
+                case ScopeOverride::Spread:
+                    out << "spread";
+                    break;
+                case ScopeOverride::Gather:
+                    out << "gather";
                     break;
                 case ScopeOverride::OnlyCurrentWorkspace:
                     out << "onlycurrentworkspace";
@@ -8279,7 +8636,8 @@ bool OverviewController::windowMatchesOverviewScope(const PHLWINDOW& window, con
         return false;
 
     if ((window->m_workspace->type() == Workspace::eWorkspaceType::SPECIAL))
-        return state.collectionPolicy.includeSpecial && containsHandle(state.managedWorkspaces, window->m_workspace) && window->m_workspace->visible();
+        return state.collectionPolicy.includeSpecial && containsHandle(state.managedWorkspaces, window->m_workspace) &&
+            (window->m_workspace->visible() || state.collectionPolicy.includeHiddenSpecial);
 
     return containsHandle(state.managedWorkspaces, window->m_workspace);
 }
@@ -8369,7 +8727,7 @@ std::string OverviewController::collectionSummary(const PHLMONITOR& monitor) con
             bool workspaceAccepted = false;
             if (window->m_workspace) {
                 if ((window->m_workspace->type() == Workspace::eWorkspaceType::SPECIAL)) {
-                    workspaceAccepted = policy.includeSpecial && window->m_workspace->visible();
+                    workspaceAccepted = policy.includeSpecial && (window->m_workspace->visible() || policy.includeHiddenSpecial);
                 } else if (policy.onlyActiveWorkspace) {
                     workspaceAccepted = std::ranges::any_of(participatingMonitors, [&](const PHLMONITOR& candidate) {
                         return candidate && candidate->m_activeWorkspace && (window->m_workspace == candidate->m_activeWorkspace || (TilesController::get() && TilesController::get()->presented(window->m_workspace) && window->m_workspace->m_monitor==candidate));
@@ -8405,6 +8763,12 @@ std::string OverviewController::collectionSummary(const PHLMONITOR& monitor) con
             break;
         case ScopeOverride::ForceAll:
             summary << "forceall";
+            break;
+        case ScopeOverride::Spread:
+            summary << "spread";
+            break;
+        case ScopeOverride::Gather:
+            summary << "gather";
             break;
     }
     summary << " mon=" << (monitor ? monitor->m_name : "?") << " total=" << total << " ok=" << accepted
@@ -8520,9 +8884,38 @@ Rect OverviewController::monitorAvailableRect(const PHLMONITOR& monitor) const {
     // Hiding an exclusive bar changes painting, not its reservation. Keep strip,
     // search and previews in the same reserved-safe logical coordinate space.
     const auto& reserved = monitor->m_reservedArea;
-    return makeRect(reserved.left(), reserved.top(),
-                    std::max(1.0, monitor->m_size.x - reserved.left() - reserved.right()),
-                    std::max(1.0, monitor->m_size.y - reserved.top() - reserved.bottom()));
+    double      left = reserved.left();
+    double      right = monitor->m_size.x - reserved.right();
+
+    // avoid_layers: comma-separated layer-shell namespaces (e.g. a desktop
+    // widget docked at a screen edge without an exclusive zone). Previews,
+    // strip and search stay on the far side of each mapped one on this
+    // monitor; one in the right half trims the right edge, otherwise the left.
+    const auto avoided = getConfigString(m_handle, "plugin:hymission:avoid_layers", "");
+    if (!avoided.empty()) {
+        const auto listed = [&](const std::string& name) {
+            std::istringstream names(avoided);
+            for (std::string entry; std::getline(names, entry, ',');) {
+                const auto first = entry.find_first_not_of(" \t");
+                const auto last = entry.find_last_not_of(" \t");
+                if (first != std::string::npos && entry.substr(first, last - first + 1) == name)
+                    return true;
+            }
+            return false;
+        };
+        const double middle = monitor->m_size.x / 2.0;
+        for (const auto& layer : Desktop::viewState()->layers()) {
+            if (!layer || !layer->mapped() || layer->m_monitor.lock() != monitor || layer->m_geometry.width <= 0 || !listed(layer->m_namespace))
+                continue;
+            const double x = layer->m_geometry.x - monitor->m_position.x;
+            if (x + layer->m_geometry.width / 2.0 >= middle)
+                right = std::min(right, x);
+            else
+                left = std::max(left, x + layer->m_geometry.width);
+        }
+    }
+
+    return makeRect(left, reserved.top(), std::max(1.0, right - left), std::max(1.0, monitor->m_size.y - reserved.top() - reserved.bottom()));
 }
 
 Rect OverviewController::workspaceStripBandRectForMonitor(const PHLMONITOR& monitor, const State& state) const {
@@ -8686,8 +9079,29 @@ PHLWINDOW OverviewController::selectedWindow() const {
 
 float OverviewController::managedPreviewAlphaFor(const PHLWINDOW& window, float fallback) const {
     const auto* managed = managedWindowFor(window);
+    // preview_opaque drops the active/inactive opacity channel (inactive_opacity
+    // and opacity rules) so previews are not see-through over a blurred
+    // backdrop; overview-owned fades below still apply.
+    const bool opaque = getConfigInt(m_handle, "plugin:hymission:preview_opaque", 0) != 0;
     float alpha = managed && window ? managed->previewAlphaWithoutActive *
-        std::clamp(window->presentation().alphaValue(Desktop::View::WINDOW_ALPHA_ACTIVE), 0.0F, 1.0F) : fallback;
+        (opaque ? 1.0F : std::clamp(window->presentation().alphaValue(Desktop::View::WINDOW_ALPHA_ACTIVE), 0.0F, 1.0F)) : fallback;
+    // A hidden special workspace (e.g. the scratchpad) is hidden again at
+    // teardown (unless a Shift-pick revealed it: then it is active and its
+    // previews stay opaque), so its previews fade with the overview instead of flying back
+    // over the workspace and then vanishing. hidden_special_fade is the share of
+    // the close animation after which they are fully transparent (opening
+    // mirrors it). A picked window has already moved to a normal workspace by
+    // then and keeps full opacity.
+    // With offscreen_animation = "fade" they fade in place like any hidden
+    // workspace's previews instead (fadeInPlace below).
+    if (managed && window && managed->hiddenSpecial && !managed->fadeInPlace && stillHiddenSpecial(window)) {
+        const double span = std::clamp(getConfigFloat(m_handle, "plugin:hymission:hidden_special_fade", 0.66, 0.05, 1.0), 0.05, 1.0);
+        alpha *= static_cast<float>(clampUnit((visualProgress() - (1.0 - span)) / span));
+    }
+    if (managed && window && managed->fadeInPlace) {
+        const double raw = clampUnit(visualProgress() / 0.8);
+        alpha *= static_cast<float>(raw * raw * (3.0 - 2.0 * raw));
+    }
     if (managed && m_groupDragSession && m_groupDragSession->settling && m_groupDragSession->commitDrop && managed->group == m_groupDragSession->group) {
         const auto elapsed = std::chrono::steady_clock::now() - m_groupDragSession->settleStart;
         const double raw = clampUnit(static_cast<double>(std::chrono::duration_cast<std::chrono::microseconds>(elapsed).count()) /
@@ -8952,10 +9366,27 @@ Rect OverviewController::offscreenAnimationEndpointFor(const ManagedWindow& wind
     return moveRectOutsideBoundsAlongDirection(baseRect, bounds, direction.x, direction.y);
 }
 
+// offscreen_animation = "fade": the rect a fading preview zooms from / to.
+static Rect fadeInPlaceRect(const Rect& slot) {
+    constexpr double scale = 0.9;
+    return makeRect(slot.centerX() - slot.width * scale / 2.0, slot.centerY() - slot.height * scale / 2.0, slot.width * scale, slot.height * scale);
+}
+
 void OverviewController::applyOffscreenOpenAnimationEndpoints(State& state) const {
+    const bool fade = offscreenFadeEnabled();
     for (auto& window : state.windows) {
-        if (!shouldUseOffscreenAnimationEndpoint(window, state))
+        window.fadeInPlace = false;
+        // The hidden scratchpad is treated like any other hidden workspace.
+        const bool hiddenSpecial = fade && window.hiddenSpecial && stillHiddenSpecial(window.window);
+        if (!hiddenSpecial && !shouldUseOffscreenAnimationEndpoint(window, state))
             continue;
+
+        if (fade) {
+            window.fadeInPlace = true;
+            window.naturalGlobal = fadeInPlaceRect(window.targetGlobal);
+            window.exitGlobal = window.naturalGlobal;
+            continue;
+        }
 
         const Rect endpoint = offscreenAnimationEndpointFor(window, window.naturalGlobal);
         window.naturalGlobal = endpoint;
@@ -8965,8 +9396,10 @@ void OverviewController::applyOffscreenOpenAnimationEndpoints(State& state) cons
 
 void OverviewController::applyOffscreenExitAnimationEndpoints(State& state, const PHLWORKSPACE& activeWorkspaceOverride) const {
     StageController::prepareOverviewExit(state.participatingMonitors, activeWorkspaceOverride);
+    const bool fade = offscreenFadeEnabled();
     for (auto& window : state.windows) {
         window.stageClosingEndpoint.reset();
+        window.fadeInPlace = false;
         if (const auto destination = StageController::overviewDestination(window.window, activeWorkspaceOverride, window.exitGlobal)) {
             if (stage::overviewEndpointVisible(*destination) || destination->viewport.revealDecorations) {
                 window.exitGlobal = destination->window;
@@ -8975,9 +9408,17 @@ void OverviewController::applyOffscreenExitAnimationEndpoints(State& state, cons
                 window.exitGlobal = offscreenAnimationEndpointFor(window, destination->window, activeWorkspaceOverride);
             continue;
         }
-        if (!shouldUseOffscreenAnimationEndpoint(window, state, activeWorkspaceOverride))
+        const bool hiddenSpecial = fade && window.hiddenSpecial && stillHiddenSpecial(window.window);
+        if (!hiddenSpecial && !shouldUseOffscreenAnimationEndpoint(window, state, activeWorkspaceOverride))
             continue;
 
+        // Recomputed for the exit: the picked window's workspace becomes
+        // visible (it flies home) and the old one's windows fade out instead.
+        if (fade) {
+            window.fadeInPlace = true;
+            window.exitGlobal = fadeInPlaceRect(window.targetGlobal);
+            continue;
+        }
         window.exitGlobal = offscreenAnimationEndpointFor(window, window.exitGlobal, activeWorkspaceOverride);
     }
 }
@@ -9072,14 +9513,9 @@ Rect OverviewController::overviewContentTargetForSlot(const PHLWINDOW& window, c
     return overviewContentRectForBorderOuter(window, outerGlobal);
 }
 
-std::optional<OverviewController::WindowTransform> OverviewController::windowTransformFor(const PHLWINDOW& window, const PHLMONITOR& monitor) const {
-    if (nativeWindowRenderActive() || !window || !monitor || !isVisible() || !ownsMonitor(monitor) || !shouldApplyOverviewTransform(window))
-        return std::nullopt;
-
-    const auto* managed = managedWindowFor(window);
-    if (!managed || !managed->targetMonitor || managed->targetMonitor != monitor)
-        return std::nullopt;
-
+// The rectangle a managed preview is drawn at this frame (strip snapshot,
+// workspace transition, drag or the normal open/close interpolation).
+Rect OverviewController::previewRenderRectFor(const PHLWINDOW& window, const ManagedWindow& managed) const {
     Rect current;
     if (m_stripPreviewContext.active) {
         // Strip thumbnails should snapshot the fully-open mini preview, not the
@@ -9087,9 +9523,9 @@ std::optional<OverviewController::WindowTransform> OverviewController::windowTra
         // an empty workspace, using the opening snapshot geometry leaves hidden
         // workspaces at their off-screen render offsets and the thumbnail falls
         // back to wallpaper-only until another refresh happens.
-        current = managed->targetGlobal;
+        current = managed.targetGlobal;
     } else {
-        current = workspaceTransitionRectForWindow(window).value_or(currentPreviewRect(*managed));
+        current = workspaceTransitionRectForWindow(window).value_or(currentPreviewRect(managed));
         if (const auto draggedPreview = draggedPreviewRenderRectFor(window); draggedPreview)
             current = *draggedPreview;
         else if (m_dropAnimation && m_dropAnimation->returning && m_dropAnimation->window == window) {
@@ -9098,6 +9534,42 @@ std::optional<OverviewController::WindowTransform> OverviewController::windowTra
             current = lerpRect(m_dropAnimation->from, m_dropAnimation->to, motion);
         }
     }
+    return current;
+}
+
+// A preview is normally drawn only on its overview monitor. A spread preview
+// whose workspace lives on another monitor flies across screens while the
+// overview opens or closes; draw it on every owned monitor its current rect
+// overlaps so the motion is continuous instead of clipped at one screen edge.
+// Settled previews sit inside their target monitor, so this adds nothing then.
+bool OverviewController::previewDrawnOnMonitor(const PHLWINDOW& window, const PHLMONITOR& monitor) const {
+    const auto preview = previewMonitorForWindow(window);
+    if (!preview || !monitor)
+        return false;
+    if (preview == monitor)
+        return true;
+    if (m_stripPreviewContext.active || m_state.collectionPolicy.requestedScope != ScopeOverride::Spread)
+        return false;
+
+    const auto* managed = managedWindowFor(window);
+    const auto  home = window->m_workspace ? window->m_workspace->m_monitor.lock() : PHLMONITOR{};
+    if (!managed || !managed->targetMonitor || home == managed->targetMonitor)
+        return false;
+
+    const Rect current = previewRenderRectFor(window, *managed);
+    return current.x < monitor->m_position.x + monitor->m_size.x && current.x + current.width > monitor->m_position.x &&
+        current.y < monitor->m_position.y + monitor->m_size.y && current.y + current.height > monitor->m_position.y;
+}
+
+std::optional<OverviewController::WindowTransform> OverviewController::windowTransformFor(const PHLWINDOW& window, const PHLMONITOR& monitor) const {
+    if (nativeWindowRenderActive() || !window || !monitor || !isVisible() || !ownsMonitor(monitor) || !shouldApplyOverviewTransform(window))
+        return std::nullopt;
+
+    const auto* managed = managedWindowFor(window);
+    if (!managed || !managed->targetMonitor || (managed->targetMonitor != monitor && !previewDrawnOnMonitor(window, monitor)))
+        return std::nullopt;
+
+    const Rect current = previewRenderRectFor(window, *managed);
     const Rect   actual = surfaceRenderGlobalRectForWindow(window);
     const double actualWidth = std::max(1.0, actual.width);
     const double actualHeight = std::max(1.0, actual.height);
@@ -9591,7 +10063,7 @@ bool OverviewController::shouldSuppressSurfaceBlur(void* surfacePassThisptr) con
         return false;
 
     const auto monitor = renderData->pMonitor.lock();
-    if (!monitor || !ownsMonitor(monitor) || !shouldApplyOverviewTransform(renderData->pWindow) || previewMonitorForWindow(renderData->pWindow) != monitor)
+    if (!monitor || !ownsMonitor(monitor) || !shouldApplyOverviewTransform(renderData->pWindow) || !previewDrawnOnMonitor(renderData->pWindow, monitor))
         return false;
 
     if (debugSurfaceLogsEnabled()) {
@@ -9611,7 +10083,7 @@ bool OverviewController::prepareSurfaceRenderData(void* surfacePassThisptr, cons
         return false;
 
     monitor = renderData->pMonitor.lock();
-    if (!monitor || !isVisible() || !ownsMonitor(monitor) || !shouldApplyOverviewTransform(renderData->pWindow) || previewMonitorForWindow(renderData->pWindow) != monitor)
+    if (!monitor || !isVisible() || !ownsMonitor(monitor) || !shouldApplyOverviewTransform(renderData->pWindow) || !previewDrawnOnMonitor(renderData->pWindow, monitor))
         return false;
 
     snapshot = {
@@ -10684,6 +11156,28 @@ void OverviewController::commitOverviewExitFocus(const PHLWINDOW& window) {
     if (!window || !window->mapped())
         return;
 
+    // A window picked from a hidden special workspace (e.g. the scratchpad)
+    // joins the workspace the overview was opened from instead of revealing
+    // the special workspace. Later commits see a normal workspace: no-op.
+    if (const auto workspace = window->m_workspace; workspace && workspace->type() == Workspace::eWorkspaceType::SPECIAL &&
+        m_state.collectionPolicy.includeHiddenSpecial && m_state.ownerWorkspace && m_state.ownerWorkspace->type() != Workspace::eWorkspaceType::SPECIAL) {
+        const auto monitor = workspace->m_monitor.lock();
+        if (m_revealHiddenSpecialOnExit && m_state.ownerMonitor) {
+            // Shift-pick: go to the window instead, opening its special
+            // workspace on the monitor the overview was opened from.
+            if (m_state.ownerMonitor->m_activeSpecialWorkspace != workspace) {
+                if (debugLogsEnabled())
+                    debugLog("[hymission] reveal hidden-special pick " + debugWindowLabel(window) + " on " + m_state.ownerMonitor->m_name);
+                workspace->rememberFocusedWindow(window);
+                m_state.ownerMonitor->setSpecialWorkspace(workspace, true);
+            }
+        } else if (!monitor || monitor->m_activeSpecialWorkspace != workspace) {
+            if (debugLogsEnabled())
+                debugLog("[hymission] move hidden-special pick " + debugWindowLabel(window) + " to " + m_state.ownerWorkspace->displayName());
+            moveWindowToWorkspaceForThumbnailDrop(window, m_state.ownerWorkspace);
+        }
+    }
+
     const bool alreadyFocused = Desktop::focusState()->window() == window;
     const bool activatedWorkspace = activateWindowWorkspaceForFocus(window);
 
@@ -11554,6 +12048,7 @@ CRegion OverviewController::transformRegionForWindow(const PHLWINDOW& window, co
 
 void OverviewController::beginOpen(const PHLMONITOR& monitor, ScopeOverride requestedScope, PHLWINDOW preferredSelectedWindow,
                                    const std::vector<WorkspaceOverride>& workspaceOverrides) {
+    m_revealHiddenSpecialOnExit = false;
     if (sessionLocked())
         return;
 
@@ -11693,6 +12188,12 @@ void OverviewController::beginOpen(const PHLMONITOR& monitor, ScopeOverride requ
                 break;
             case ScopeOverride::ForceAll:
                 out << "forceall";
+                break;
+            case ScopeOverride::Spread:
+                out << "spread";
+                break;
+            case ScopeOverride::Gather:
+                out << "gather";
                 break;
         }
         out << " monitors=" << m_state.participatingMonitors.size() << " workspaces=" << m_state.managedWorkspaces.size() << " fullscreenBackups="
@@ -12053,7 +12554,14 @@ void OverviewController::deactivate() {
     const bool shouldDelayRestoreNativeAnimations = m_animationsEnabledOverridden && m_state.closeMode != CloseMode::Abort;
     const bool shouldPreserveExitFocus = desiredFocus && m_inputFollowMouseOverridden && m_inputFollowMouseBackup != 0;
     const bool preferGoalVisiblePoint = shouldPreserveExitFocus && shouldPreferGoalExitGeometry(desiredFocus);
-    const auto focusMonitor = desiredFocus ? (previewMonitorForWindow(desiredFocus) ? previewMonitorForWindow(desiredFocus) : desiredFocus->m_monitor.lock()) : PHLMONITOR{};
+    // Spread and gather show previews away from the window's own monitor; the
+    // focused window (and so the cursor warp) belongs on its real monitor.
+    const bool previewsAwayFromHome =
+        m_state.collectionPolicy.requestedScope == ScopeOverride::Spread || m_state.collectionPolicy.requestedScope == ScopeOverride::Gather;
+    const auto focusMonitor = !desiredFocus      ? PHLMONITOR{} :
+        previewsAwayFromHome                     ? desiredFocus->m_monitor.lock() :
+        previewMonitorForWindow(desiredFocus)    ? previewMonitorForWindow(desiredFocus) :
+                                                   desiredFocus->m_monitor.lock();
     clearToggleSwitchSession();
     m_primaryButtonPressed = false;
     m_hoverSelectionAnchorValid = false;
@@ -12125,6 +12633,9 @@ void OverviewController::deactivate() {
     clearPickLabelPrefixState();
     clearSpatialPickCache();
     clearHiddenStripLayerProxies();
+    m_windowTitleTextures.clear();
+    m_windowTitlesDrawnInPass.clear();
+    m_revealHiddenSpecialOnExit = false;
     restoreOverviewRenderState();
     deactivateHooks();
     setFullscreenRenderOverride(false);
@@ -13167,7 +13678,8 @@ void OverviewController::clearStripWindowDragState() {
 
 void OverviewController::activateStripTarget(std::size_t index) {
     // Force-all keeps the strip as a drag target without switching workspaces on click.
-    if (m_state.collectionPolicy.requestedScope == ScopeOverride::ForceAll && (index>=m_state.stripEntries.size() || !m_state.stripEntries[index].tileId))
+    if ((m_state.collectionPolicy.requestedScope == ScopeOverride::ForceAll || m_state.collectionPolicy.requestedScope == ScopeOverride::Spread ||
+         m_state.collectionPolicy.requestedScope == ScopeOverride::Gather) && (index>=m_state.stripEntries.size() || !m_state.stripEntries[index].tileId))
         return;
 
     if (index >= m_state.stripEntries.size())
@@ -13548,6 +14060,10 @@ void OverviewController::renderSelectionChrome() const {
     const bool showFocusIndicator = showFocusIndicatorEnabled();
     const bool isThumbnail = m_state.engine == LayoutEngine::Thumbnail;
 
+    // The focus indicator already titles the selected preview; do not repeat it.
+    if (showWindowTitlesEnabled() && !isThumbnail)
+        renderWindowTitles(progress, renderMonitor, showFocusIndicator);
+
     const auto thumbnailGroupRect = [&](std::size_t rowGroup) -> Rect {
         Rect g{};
         bool first = true;
@@ -13604,6 +14120,151 @@ void OverviewController::renderSelectionChrome() const {
         }
     }
 
+}
+
+// show_window_titles: a title (semi-bold, on a dark pill) above every preview,
+// ellipsized to the preview's target width, with its workspace on the right;
+// the selected preview's title is drawn at full opacity.
+//
+// Titles are normally drawn by an OverviewTitlePassElement queued right after
+// the window's border, so they share the window's z-order: a preview sliding
+// over another one during a relayout also covers that one's title. This
+// overlay pass only draws the titles of windows that queued none (no border).
+void OverviewController::renderWindowTitles(double progress, const PHLMONITOR& renderMonitor, bool skipSelected) const {
+    for (std::size_t index = 0; index < m_state.windows.size(); ++index) {
+        const auto& managed = m_state.windows[index];
+        if (managed.targetMonitor != renderMonitor || !managed.window)
+            continue;
+        if (m_windowTitlesDrawnInPass.contains({reinterpret_cast<std::uintptr_t>(managed.window.get()), renderMonitor->m_id}))
+            continue;
+        if (skipSelected && m_state.selectedIndex && *m_state.selectedIndex == index)
+            continue;
+        renderWindowTitle(index, progress, renderMonitor);
+    }
+    std::erase_if(m_windowTitlesDrawnInPass, [&](const auto& key) { return key.second == renderMonitor->m_id; });
+}
+
+bool OverviewController::queueWindowTitlePass(const PHLWINDOW& window, const PHLMONITOR& monitor) const {
+    if (!showWindowTitlesEnabled() || m_state.engine == LayoutEngine::Thumbnail || m_draggedWindowIndex || m_stripPreviewContext.active ||
+        m_stripSnapshotRenderDepth > 0 || visualProgress() <= 0.0)
+        return false;
+    const auto* managed = managedWindowFor(window);
+    if (!managed || managed->targetMonitor != monitor)
+        return false;
+
+    renderContext().m_pass.add(makeUnique<OverviewTitlePassElement>(const_cast<OverviewController*>(this), window, monitor));
+    return true;
+}
+
+void OverviewController::renderWindowTitleInPass(const PHLWINDOW& window, const PHLMONITOR& renderMonitor) const {
+    for (std::size_t index = 0; index < m_state.windows.size(); ++index) {
+        if (m_state.windows[index].window != window || m_state.windows[index].targetMonitor != renderMonitor)
+            continue;
+
+        m_windowTitlesDrawnInPass.insert({reinterpret_cast<std::uintptr_t>(window.get()), renderMonitor->m_id});
+        // The focus indicator already titles the selected preview.
+        if (showFocusIndicatorEnabled() && m_state.selectedIndex && *m_state.selectedIndex == index)
+            return;
+        renderWindowTitle(index, visualProgress(), renderMonitor);
+        return;
+    }
+}
+
+void OverviewController::renderWindowTitle(std::size_t index, double progress, const PHLMONITOR& renderMonitor) const {
+    const auto& managed = m_state.windows[index];
+    if (!managed.window || managed.title.empty() || progress <= 0.0)
+        return;
+
+    const double sizeConfig = getConfigFloat(m_handle, "plugin:hymission:window_title_font_size", 12.0, 6, 48);
+    const int    fontSize = scaleFontSizeForRender(renderMonitor, static_cast<int>(std::lround(std::clamp(sizeConfig, 6.0, 48.0))));
+    const double opacity = std::clamp(getConfigFloat(m_handle, "plugin:hymission:window_title_opacity", 0.6, 0, 1), 0.0, 1.0);
+    const double gap = scaleLengthForRender(renderMonitor, 4.0);
+    const bool   shortTitles = getConfigInt(m_handle, "plugin:hymission:window_title_short", 1) != 0;
+    const bool   showWorkspace = getConfigInt(m_handle, "plugin:hymission:window_title_workspace", 1) != 0;
+    const int    weight = static_cast<int>(std::clamp<long>(getConfigInt(m_handle, "plugin:hymission:window_title_weight", 600), 100, 900));
+    const double backing = std::clamp(getConfigFloat(m_handle, "plugin:hymission:window_title_backing", 0.6, 0, 1), 0.0, 1.0);
+    const double padX = scaleLengthForRender(renderMonitor, 6.0);
+    const double padY = scaleLengthForRender(renderMonitor, 2.0);
+    const bool   selected = m_state.selectedIndex && *m_state.selectedIndex == index;
+
+    // Size the text from the settled slot so animation frames reuse it.
+    const Rect        slot = rectToMonitorRenderLocal(managed.targetGlobal, renderMonitor);
+    const int         slotWidth = std::max(1, static_cast<int>(std::lround(slot.width)));
+    const std::string text = shortTitles ? shortWindowTitle(managed.title, managed.window->metadata().appID()) : managed.title;
+    const std::string workspace = showWorkspace ? workspaceTitleLabel(managed.window->m_workspace) : std::string{};
+    if (text.empty())
+        return;
+    auto& entry = m_windowTitleTextures[{reinterpret_cast<std::uintptr_t>(managed.window.get()), renderMonitor->m_id}];
+    if (!entry.texture || entry.title != text || entry.workspace != workspace || entry.maxWidth != slotWidth || entry.fontSize != fontSize || entry.weight != weight) {
+        // The workspace label gets at most half the slot; the title the rest.
+        auto workspaceTexture = workspace.empty() ? SP<Render::ITexture>{} :
+                                                    g_pHyprRenderer->renderText(workspace, focusTitleColor(), fontSize, false, "", std::max(1, slotWidth / 2), weight);
+        const int labelWidth = workspaceTexture ? static_cast<int>(std::lround(workspaceTexture->m_size.x + padX * 4.0 + gap)) : 0;
+        entry = {
+            .title = text,
+            .maxWidth = slotWidth,
+            .fontSize = fontSize,
+            .weight = weight,
+            .texture = g_pHyprRenderer->renderText(text, focusTitleColor(), fontSize, false, "", std::max(1, slotWidth - labelWidth - static_cast<int>(std::lround(padX * 2.0))), weight),
+            .workspace = workspace,
+            .workspaceTexture = workspaceTexture,
+        };
+    }
+    if (!entry.texture)
+        return;
+
+    // The title is placed relative to the moving preview, never pinned to the
+    // screen. Whether it sits above the preview or inside its top edge is
+    // decided from the settled slot (no room above it under the search header),
+    // so it does not jump between the two while the preview animates.
+    const Rect   headerLocal = reserveSearchHeader(overviewAvailableRectForMonitor(renderMonitor, m_state)).header;
+    const double headerBottom = rectToMonitorRenderLocal(makeRect(renderMonitor->m_position.x + headerLocal.x, renderMonitor->m_position.y + headerLocal.y,
+                                                                  headerLocal.width, headerLocal.height),
+                                                         renderMonitor)
+                                    .y +
+        scaleLengthForRender(renderMonitor, headerLocal.height);
+    const auto&  size = entry.texture->m_size;
+    const double above = size.y + padY + gap;
+    const bool   inside = slot.y - above - padY < headerBottom;
+    const Rect   preview = rectToMonitorRenderLocal(currentPreviewRect(managed), renderMonitor);
+    const Rect   title = makeRect(preview.x + padX, inside ? preview.y + padY + gap : preview.y - above, size.x, size.y);
+    // Follow the preview's own fades (e.g. the hidden scratchpad) as well as
+    // the overview's.
+    const double windowAlpha = std::clamp(static_cast<double>(managedPreviewAlphaFor(managed.window, 1.0F)), 0.0, 1.0);
+    const float  alpha = static_cast<float>(progress * windowAlpha * (selected ? 1.0 : opacity));
+    // Each text sits on a dark rounded pill; one drawn over the preview always
+    // gets one so it stays legible on light content.
+    const double pill = (inside ? std::max(backing, 0.55) : backing) * progress * windowAlpha;
+    const auto   drawText = [&](const SP<Render::ITexture>& texture, const Rect& rect) {
+        if (pill > 0.0)
+            g_pHyprOpenGL->renderRect(renderContext(), toBox(makeRect(rect.x - padX, rect.y - padY, rect.width + padX * 2.0, rect.height + padY * 2.0)),
+                                      CHyprColor(0.0, 0.0, 0.0, pill), {.round = static_cast<int>(std::lround(padX))});
+        g_pHyprOpenGL->renderTexture(renderContext(), texture, toBox(rect), {.a = alpha});
+    };
+    drawText(entry.texture, title);
+    // Workspace name, right-aligned to the preview's edge.
+    if (entry.workspaceTexture) {
+        const auto& labelSize = entry.workspaceTexture->m_size;
+        const double x = std::max(title.x + title.width + padX * 2.0 + gap, preview.x + preview.width - labelSize.x - padX);
+        drawText(entry.workspaceTexture, makeRect(x, title.y, labelSize.x, labelSize.y));
+    }
+}
+
+std::string OverviewController::workspaceTitleLabel(const PHLWORKSPACE& workspace) const {
+    if (!workspace)
+        return {};
+
+    // Report the real name even while the overview has renamed workspaces.
+    std::string name = workspace->displayName();
+    for (const auto& backup : m_workspaceNameBackups) {
+        if (backup.workspace == workspace) {
+            name = backup.name;
+            break;
+        }
+    }
+    if (name.starts_with("special:"))
+        name.erase(0, std::string_view{"special:"}.size());
+    return name;
 }
 
 void OverviewController::renderDraggedWindowPreview() const {
@@ -15137,6 +15798,12 @@ OverviewController::State OverviewController::buildState(const PHLMONITOR& monit
                 addWorkspace(candidateMonitor->m_activeSpecialWorkspace);
         }
     }
+    if (state.collectionPolicy.includeHiddenSpecial) {
+        for (const auto& workspace : workspaceStateWorkspaces()) {
+            if (workspace && workspace->type() == Workspace::eWorkspaceType::SPECIAL)
+                addWorkspace(workspace);
+        }
+    }
 
     if (workspaceRowsEnabled(m_handle)) {
         std::stable_sort(state.managedWorkspaces.begin(), state.managedWorkspaces.end(), [](const PHLWORKSPACE& lhs, const PHLWORKSPACE& rhs) {
@@ -15331,7 +15998,8 @@ OverviewController::State OverviewController::buildState(const PHLMONITOR& monit
         if (!allowDirectNiriOverviewLayout)
             return std::nullopt;
 
-        if (state.collectionPolicy.requestedScope == ScopeOverride::ForceAll)
+        if (state.collectionPolicy.requestedScope == ScopeOverride::ForceAll || state.collectionPolicy.requestedScope == ScopeOverride::Spread ||
+            state.collectionPolicy.requestedScope == ScopeOverride::Gather)
             return std::nullopt;
 
         if (!niriModeEnabled() || !window || !targetMonitor || (static_cast<bool>(window->m_state & Desktop::View::WINDOW_STATE_PINNED) && !allowPinned) || !window->m_workspace || !window->m_workspace->space() ||
@@ -15477,6 +16145,10 @@ OverviewController::State OverviewController::buildState(const PHLMONITOR& monit
             .groupCurrentIndex = window->grouping().group() ? window->grouping().group()->getCurrentIdx() : 0,
             .collapsedGroup = groupPolicy == GroupedWindowsPolicy::Collapsed && static_cast<bool>(window->grouping().group()),
         });
+        if (window->m_workspace && window->m_workspace->type() == Workspace::eWorkspaceType::SPECIAL) {
+            const auto specialMonitor = window->m_workspace->m_monitor.lock();
+            state.windows.back().hiddenSpecial = !specialMonitor || specialMonitor->m_activeSpecialWorkspace != window->m_workspace;
+        }
 
         if (directNiriSlot) {
             auto& managed = state.windows.back();
@@ -15509,6 +16181,11 @@ OverviewController::State OverviewController::buildState(const PHLMONITOR& monit
                     layoutOuterGlobal.height,
                 }, windowIndex, rowGroupForWindow(window)));
     }
+
+    if (state.collectionPolicy.requestedScope == ScopeOverride::Spread || state.collectionPolicy.requestedScope == ScopeOverride::Gather)
+        spreadWorkspacesAcrossMonitors(state, inputsByMonitor);
+    if (!state.collectionPolicy.onlyActiveWorkspace && getConfigInt(m_handle, "plugin:hymission:group_by_workspace", 0) != 0)
+        orderLayoutInputsByWorkspace(state, inputsByMonitor);
 
     std::vector<PHLMONITOR> activeParticipatingMonitors;
     std::vector<OverviewLayoutRegion> layoutRegions;

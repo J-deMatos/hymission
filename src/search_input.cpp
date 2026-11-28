@@ -152,7 +152,8 @@ gboolean keyPressed(GtkEventControllerKey* controller, guint keyval, guint, GdkM
             return sendPacket('N', "1") ? TRUE : FALSE;
         case GDK_KEY_Return:
         case GDK_KEY_KP_Enter:
-            return sendPacket('A') ? TRUE : FALSE;
+            // Payload "shift": Shift+Return (reveal a picked scratchpad window).
+            return sendPacket('A', (modifiers & GDK_SHIFT_MASK) ? "shift" : "") ? TRUE : FALSE;
         case GDK_KEY_Escape:
             return sendPacket('E') ? TRUE : FALSE;
         default:

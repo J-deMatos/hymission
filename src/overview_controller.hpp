@@ -17,6 +17,8 @@ struct SEventLoopDoLaterLock;
 #include <cstdint>
 #include <cstddef>
 #include <functional>
+#include <map>
+#include <set>
 #include <memory>
 #include <optional>
 #include <string>
@@ -74,6 +76,12 @@ class OverviewController {
         Default,
         OnlyCurrentWorkspace,
         ForceAll,
+        // Same collection as ForceAll, but whole workspaces are redistributed
+        // across participating monitors so every screen shares the windows.
+        Spread,
+        // Same collection as ForceAll, but every preview is gathered onto the
+        // monitor the overview opens on; other monitors keep their desktop.
+        Gather,
     };
 
     explicit OverviewController(HANDLE handle);
@@ -169,6 +177,7 @@ class OverviewController {
     [[nodiscard]] bool nativeWindowRenderActive() const;
 
     friend class OverviewOverlayPassElement;
+    friend class OverviewTitlePassElement;
 
     enum class Phase {
         Inactive,
@@ -195,6 +204,9 @@ class OverviewController {
         bool          onlyActiveWorkspace = false;
         bool          onlyActiveMonitor = true;
         bool          includeSpecial = false;
+        // Also collect special workspaces that are not shown (e.g. a hidden
+        // scratchpad); requires includeSpecial.
+        bool          includeHiddenSpecial = false;
     };
 
     struct FullscreenWorkspaceBackup {
@@ -232,6 +244,12 @@ class OverviewController {
         bool         isFloating = false;
         bool         isPinned = false;
         bool         isNiriFloatingOverlay = false;
+        // On a special workspace that was hidden when overview opened (e.g. the
+        // scratchpad): it has no on-screen home, so it fades with the overview.
+        bool         hiddenSpecial = false;
+        // offscreen_animation = "fade": its workspace is not on screen, so it
+        // fades and zooms in place at its slot instead of sliding in from the edge.
+        bool         fadeInPlace = false;
         SP<Desktop::View::CGroup> group;
         std::vector<PHLWINDOWREF> groupMembers;
         std::size_t  groupCurrentIndex = 0;
@@ -550,6 +568,7 @@ class OverviewController {
     [[nodiscard]] LayoutConfig layoutConfigForState(const State& state) const;
     [[nodiscard]] CollectionPolicy loadCollectionPolicy(ScopeOverride requestedScope) const;
     [[nodiscard]] std::optional<ScopeOverride> parseScopeOverride(const std::string& args, std::string& error) const;
+    [[nodiscard]] ScopeOverride recommandCompactScope() const;
     [[nodiscard]] bool         expandSelectedWindowEnabled() const;
     [[nodiscard]] std::string  hoverRelayoutAnimationConfig() const;
     [[nodiscard]] double       hoverRelayoutDurationMs() const;
@@ -562,6 +581,34 @@ class OverviewController {
     [[nodiscard]] bool         switchToggleAutoNextEnabled() const;
     [[nodiscard]] std::string  switchReleaseKeyConfig() const;
     [[nodiscard]] bool         gestureInvertVerticalEnabled() const;
+    void                       spreadWorkspacesAcrossMonitors(State& state, std::unordered_map<MONITORID, std::vector<WindowInput>>& inputsByMonitor) const;
+    void                       orderLayoutInputsByWorkspace(const State& state, std::unordered_map<MONITORID, std::vector<WindowInput>>& inputsByMonitor) const;
+    [[nodiscard]] bool         offscreenFadeEnabled() const;
+    [[nodiscard]] bool         drawsPreviewBelow(const PHLWINDOW& window) const;
+    void                       renderPreviewsBelow(const PHLMONITOR& monitor);
+    [[nodiscard]] bool         previewDrawnOnMonitor(const PHLWINDOW& window, const PHLMONITOR& monitor) const;
+    [[nodiscard]] bool         showWindowTitlesEnabled() const;
+    void                       renderWindowTitles(double progress, const PHLMONITOR& renderMonitor, bool skipSelected) const;
+    void                       renderWindowTitle(std::size_t index, double progress, const PHLMONITOR& renderMonitor) const;
+    void                       renderWindowTitleInPass(const PHLWINDOW& window, const PHLMONITOR& renderMonitor) const;
+    bool                       queueWindowTitlePass(const PHLWINDOW& window, const PHLMONITOR& monitor) const;
+    [[nodiscard]] std::string  workspaceTitleLabel(const PHLWORKSPACE& workspace) const;
+
+    struct WindowTitleTexture {
+        std::string          title;
+        int                  maxWidth = 0;
+        int                  fontSize = 0;
+        int                  weight = 0;
+        SP<Render::ITexture> texture;
+        std::string          workspace;
+        SP<Render::ITexture> workspaceTexture;
+    };
+    // show_window_titles textures keyed by (window, monitor id); re-rendered only
+    // when the text, available width or font size changes, cleared on close.
+    mutable std::map<std::pair<std::uintptr_t, MONITORID>, WindowTitleTexture> m_windowTitleTextures;
+    // (window, monitor) titles already drawn this frame by their own pass element.
+    mutable std::set<std::pair<std::uintptr_t, MONITORID>> m_windowTitlesDrawnInPass;
+    [[nodiscard]] Rect         previewRenderRectFor(const PHLWINDOW& window, const ManagedWindow& managed) const;
     [[nodiscard]] bool         workspaceSwipeInvertEnabled() const;
     [[nodiscard]] bool         workspaceChangeKeepsOverviewEnabled() const;
     [[nodiscard]] bool         hideBarsWhenStripShownEnabled() const;
@@ -1070,6 +1117,12 @@ class OverviewController {
     bool                     m_stripSnapshotRefreshScheduled = false;
     bool                     m_primaryButtonPressed = false;
     bool                     m_closeButtonPressLatched = false; // swallow release after close-button click
+    // Shift+click / Shift+Return: a picked hidden-special window reveals its
+    // special workspace on the owner monitor instead of joining the owner workspace.
+    bool                     m_revealHiddenSpecialOnExit = false;
+    // Set while renderPreviewsBelow() draws hidden-workspace previews ahead of
+    // the visible windows; the native passes skip them otherwise.
+    bool                     m_drawingPreviewsBelow = false;
     bool                     m_groupLabelPressLatched = false;
     bool                     m_closeCursorOverride = false;     // forcing the "pointer" cursor while hover
     std::optional<std::size_t> m_pressedStripIndex;

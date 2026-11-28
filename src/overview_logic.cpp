@@ -729,7 +729,7 @@ std::optional<ToggleArguments> parseToggleArguments(std::string_view value) {
             if (result.direction == ToggleDirection::Reverse)
                 return std::nullopt;
             result.direction = ToggleDirection::Reverse;
-        } else if (token == "onlycurrentworkspace" || token == "forceall") {
+        } else if (token == "onlycurrentworkspace" || token == "forceall" || token == "spread" || token == "gather") {
             if (!result.scope.empty())
                 return std::nullopt;
             result.scope = std::string(token);
@@ -743,6 +743,38 @@ std::optional<ToggleArguments> parseToggleArguments(std::string_view value) {
     }
 
     return result;
+}
+
+std::string shortWindowTitle(std::string_view title, std::string_view appId) {
+    const auto lower = [](std::string_view value) {
+        std::string out(value);
+        for (auto& ch : out)
+            ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        return out;
+    };
+    constexpr std::string_view SEPARATOR = " - ";
+
+    // Reverse-DNS app ids (eu.betterbird.Betterbird) are matched by their last part.
+    std::string app = lower(appId);
+    if (const auto dot = app.rfind('.'); dot != std::string::npos)
+        app = app.substr(dot + 1);
+
+    const auto suffixAt = title.rfind(SEPARATOR);
+    if (app.empty() || suffixAt == std::string_view::npos)
+        return std::string(title);
+
+    const std::string suffix = lower(trimAsciiWhitespace(title.substr(suffixAt + SEPARATOR.size())));
+    if (suffix.empty() || (suffix.find(app) == std::string::npos && app.find(suffix) == std::string::npos))
+        return std::string(title);
+
+    const std::string_view base = title.substr(0, suffixAt);
+    const bool editor = app == "codium" || app == "vscodium" || app == "code" || app == "code-oss";
+    if (editor) {
+        // "<file> - <project> - VSCodium": the project tells similar windows apart.
+        if (const auto projectAt = base.rfind(SEPARATOR); projectAt != std::string_view::npos)
+            return std::string(trimAsciiWhitespace(base.substr(projectAt + SEPARATOR.size())));
+    }
+    return std::string(trimAsciiWhitespace(base));
 }
 
 std::optional<std::string> legacyFullscreenDispatcherArguments(std::string_view mode, std::string_view action) {

@@ -471,6 +471,19 @@ int main() {
     ok &= expect(scopedReverseToggle && scopedReverseToggle->scope == "forceall" && scopedReverseToggle->direction == ToggleDirection::Reverse,
                  "toggle arguments should combine a scope with reverse direction");
     ok &= expect(!parseToggleArguments("unknown").has_value(), "toggle arguments should reject unknown values");
+    ok &= expect(parseToggleArguments("gather").has_value() && parseToggleArguments("spread").has_value(), "toggle arguments should accept gather and spread");
+    ok &= expect(shortWindowTitle("README.md - phase-diagram-notes - VSCodium", "codium") ==
+                     "phase-diagram-notes",
+                 "VSCodium titles should shorten to the project name");
+    ok &= expect(shortWindowTitle("Extension: Codex – OpenAI’s coding agent - lattice-sim - VSCodium", "codium") == "lattice-sim",
+                 "only the ' - ' separator splits; an en dash inside a segment is kept");
+    ok &= expect(shortWindowTitle("dotfiles - VSCodium", "codium") == "dotfiles", "a lone project segment stays");
+    ok &= expect(shortWindowTitle("Paper draft - Online LaTeX Editor Overleaf - Brave", "brave-browser") == "Paper draft - Online LaTeX Editor Overleaf",
+                 "other apps should only lose the trailing app name");
+    ok &= expect(shortWindowTitle("Inbox - user@example.org - Betterbird", "eu.betterbird.Betterbird") == "Inbox - user@example.org",
+                 "reverse-DNS app ids match by their last component");
+    ok &= expect(shortWindowTitle("vim - notes", "Alacritty") == "vim - notes", "a trailing segment that is not the app name stays");
+    ok &= expect(shortWindowTitle("Alacritty", "Alacritty") == "Alacritty", "titles without a separator stay");
     ok &= expect(!parseToggleArguments("reverse,reverse").has_value(), "toggle arguments should reject duplicate direction values");
     ok &= expect(!parseToggleArguments("forceall,").has_value(), "toggle arguments should reject empty trailing values");
     ok &= expect(legacyFullscreenDispatcherArguments("", "") == std::optional<std::string>{"0 toggle"},
