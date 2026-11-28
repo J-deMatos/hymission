@@ -264,6 +264,14 @@ class OverviewShadowPassElement final : public IPassElement {
         return "OverviewShadowPassElement";
     }
 
+    // The window this shadow belongs to (offscreen_animation = "smoke" dissolves it too).
+    void setOwner(const PHLWINDOW& window) {
+        m_owner = window;
+    }
+    PHLWINDOW owner() const {
+        return m_owner.lock();
+    }
+
     ePassElementType type() override {
         return EK_CUSTOM;
     }
@@ -280,6 +288,7 @@ class OverviewShadowPassElement final : public IPassElement {
     CBox       m_cutoutTarget;
     float      m_cutoutRadius = 0;
     std::optional<CBox> m_shadowClip;
+    PHLWINDOWREF        m_owner;
 };
 
 // show_window_titles: one window's title, queued right after that window's
@@ -328,6 +337,10 @@ class OverviewTitlePassElement final : public IPassElement {
 
     const char* passName() override {
         return "OverviewTitlePassElement";
+    }
+
+    PHLWINDOW window() const {
+        return m_window.lock();
     }
 
     ePassElementType type() override {
@@ -4437,7 +4450,7 @@ void OverviewController::renderOverviewBorderForRect(const PHLWINDOW& window, co
     data.grad2 = gradient->current;
     data.hasGrad2 = gradient->transitioning;
     data.lerp = gradient->transitioning ? gradient->progress : 0.F;
-    data.a = managedPreviewAlphaFor(window, alpha);
+    data.a = managedPreviewAlphaFor(window, alpha, !smokeDrawsWindow(window));
     data.round = innerRounding;
     data.borderSize = borderSize;
     data.outerRound = outerRound;
@@ -4537,7 +4550,7 @@ void OverviewController::renderOverviewShadowForRect(const PHLWINDOW& window, co
 
     // Desktop decorations do not disappear as the overview reaches its native
     // endpoint. Use the window's real alpha, exactly as the border/body do.
-    const float previewAlpha = managedPreviewAlphaFor(window, alpha);
+    const float previewAlpha = managedPreviewAlphaFor(window, alpha, !smokeDrawsWindow(window));
     if (immediate)
         g_pHyprOpenGL->renderRoundedShadow(renderContext(), shadowBox, shadowRound, static_cast<float>(roundingPower), renderRange, Config::CGradientValueData{shadowColor}, previewAlpha, window->presentation().renderPresentation());
     else {
@@ -4571,9 +4584,10 @@ void OverviewController::renderOverviewShadowForRect(const PHLWINDOW& window, co
                     shadowClip=toBox(rectToMonitorRenderLocal({view.allocation.x,view.allocation.y,view.allocation.w,view.allocation.h},monitor));
             }
         }
-        renderContext().m_pass.add(makeUnique<OverviewShadowPassElement>(
-            shadowBox, shadowRound, static_cast<float>(roundingPower), renderRange, shadowColor, previewAlpha,
-            cutoutWindow, cutoutSource, cutoutTarget, cutoutRadius, shadowClip));
+        auto shadow = makeUnique<OverviewShadowPassElement>(shadowBox, shadowRound, static_cast<float>(roundingPower), renderRange, shadowColor, previewAlpha,
+                                                            cutoutWindow, cutoutSource, cutoutTarget, cutoutRadius, shadowClip);
+        shadow->setOwner(window);
+        renderContext().m_pass.add(std::move(shadow));
     }
 }
 
@@ -4697,6 +4711,19 @@ void OverviewController::calculateUVForSurfaceHook(const PHLWINDOW& window, SP<C
     m_calculateUVForSurfaceOriginal(g_pHyprRenderer->elementRenderer().get(), renderContext(), window, std::move(surface), monitor, main, adjustedProjSize, adjustedProjSizeUnscaled, fixMisalignedFSV1);
 }
 
+// The window whose outline, shadow or title `element` draws, if any. (Previews
+// replace the native shadow with OverviewShadowPassElement; native glow and
+// shadow elements do not expose their window.)
+static PHLWINDOW decorationOwner(IPassElement* element) {
+    if (const auto* border = dynamic_cast<CBorderPassElement*>(element))
+        return border->m_data.window.lock();
+    if (const auto* shadow = dynamic_cast<OverviewShadowPassElement*>(element))
+        return shadow->owner();
+    if (const auto* title = dynamic_cast<OverviewTitlePassElement*>(element))
+        return title->window();
+    return {};
+}
+
 void OverviewController::rendererDrawElementHook(void* rendererThisptr, WP<IPassElement> element, const CRegion& damage) {
     if (!m_rendererDrawElementOriginal)
         return;
@@ -4721,6 +4748,20 @@ void OverviewController::rendererDrawElementHook(void* rendererThisptr, WP<IPass
         if (window && monitor && ownsMonitor(monitor) && smokeDrawsWindow(window) && previewDrawnOnMonitor(window, monitor)) {
             const ScopedFlag smoking(m_smokeLayerActive, true);
             if (drawSmokeLayer(window, monitor, [&](const CRegion& layerDamage) { m_rendererDrawElementOriginal(rendererThisptr, renderContext(), element, layerDamage); }))
+                return;
+        }
+    }
+
+    // Its outline, shadow and title dissolve with it: the same smoke layer
+    // and noise, drawn at full opacity (the smoke does the fading).
+    if (element && !m_smokeLayerActive && !nativeWindowRenderActive() && isVisible() && offscreenSmokeEnabled()) {
+        const auto owner = decorationOwner(element.get());
+        const auto layerMonitor = renderContext().m_data.pMonitor.lock();
+        if (owner && layerMonitor && ownsMonitor(layerMonitor) && smokeDrawsWindow(owner) && previewDrawnOnMonitor(owner, layerMonitor)) {
+            const ScopedFlag smoking(m_smokeLayerActive, true);
+            m_smokeLayerWindow = owner;
+            Hyprutils::Utils::CScopeGuard forget{[this] { m_smokeLayerWindow.reset(); }};
+            if (drawSmokeLayer(owner, layerMonitor, [&](const CRegion& layerDamage) { m_rendererDrawElementOriginal(rendererThisptr, renderContext(), element, layerDamage); }))
                 return;
         }
     }
@@ -9177,7 +9218,7 @@ float OverviewController::managedPreviewAlphaFor(const PHLWINDOW& window, float 
         const double span = std::clamp(getConfigFloat(m_handle, "plugin:hymission:hidden_special_fade", 0.66, 0.05, 1.0), 0.05, 1.0);
         alpha *= static_cast<float>(clampUnit((visualProgress() - (1.0 - span)) / span));
     }
-    if (managed && window && managed->fadeInPlace && offscreenFade) {
+    if (managed && window && managed->fadeInPlace && offscreenFade && !(m_smokeLayerActive && m_smokeLayerWindow.lock() == window)) {
         const double raw = clampUnit(visualProgress() / 0.8);
         alpha *= static_cast<float>(raw * raw * (3.0 - 2.0 * raw));
     }
@@ -14283,7 +14324,9 @@ void OverviewController::renderWindowTitleInPass(const PHLWINDOW& window, const 
         // The focus indicator already titles the selected preview.
         if (showFocusIndicatorEnabled() && m_state.selectedIndex && *m_state.selectedIndex == index)
             return;
-        renderWindowTitle(index, visualProgress(), renderMonitor);
+        // Inside its smoke layer the title dissolves with the window instead.
+        const bool smoking = m_smokeLayerActive && m_smokeLayerWindow.lock() == window;
+        renderWindowTitle(index, smoking ? 1.0 : visualProgress(), renderMonitor);
         return;
     }
 }

@@ -177,7 +177,8 @@ bool SmokeEffect::draw(const PHLMONITOR& monitor, const Params& params, const st
     const double     side = r.h * (0.6 * turbulence + 0.2);
     const double     down = r.h * (0.3 * turbulence + 0.1);
     const CBox       reach = outwardPixels(CBox{r.x - side, r.y - up, r.w + side * 2, r.h + up + down}).intersection(output);
-    const double     margin = r.h * 0.25;
+    // Room for the window's title, drawn just above it.
+    const double     margin = r.h * 0.25 + 64.0;
     const CBox       sample = outwardPixels(CBox{r.x - margin, r.y - margin, r.w + margin * 2, r.h + margin * 2}).intersection(output);
     const CRegion    outputDamage = state.damage.copy().intersect(reach);
     if (reach.empty() || sample.empty() || outputDamage.empty())

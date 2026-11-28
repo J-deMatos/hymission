@@ -34,3 +34,16 @@ config, headless 1600x900 output, five terminals on visible and hidden
 workspaces) with grim frames: smoke dissolve on close and condensing on open,
 fade with scale 0.6 and drift 0.3, and slide unchanged; overview ends inactive.
 Not yet seen on the live session.
+
+Follow-up (same day): the 1-px border, the overview shadow and the window title
+of a smoking preview kept their eased fade, so they lingered after the window
+had dissolved. They are now drawn through the window's own smoke layer (same
+rect and seed) at full opacity: rendererDrawElementHook maps CBorderPassElement
+(m_data.window), OverviewShadowPassElement (new owner) and
+OverviewTitlePassElement to their window; managedPreviewAlphaFor skips the fade
+for the window whose layer is being drawn; the title uses progress 1 inside its
+layer. The scratch sample area grew by 64 px for the title above the preview.
+Native CShadowPassElement/CInnerGlowPassElement are not matched (owningWindow()
+is protected; previews use OverviewShadowPassElement and the glow is off here).
+Nested check with 1-px borders, shadows and titles: titles break up first with
+the window's top edge; no outline or shadow remains. CTest 18/18.
