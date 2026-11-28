@@ -59,6 +59,8 @@ struct wl_event_source;
 
 namespace hymission {
 
+class SmokeEffect;
+
 using Fullscreen::eFullscreenMode;
 using Fullscreen::FSMODE_NONE;
 
@@ -584,6 +586,18 @@ class OverviewController {
     void                       spreadWorkspacesAcrossMonitors(State& state, std::unordered_map<MONITORID, std::vector<WindowInput>>& inputsByMonitor) const;
     void                       orderLayoutInputsByWorkspace(const State& state, std::unordered_map<MONITORID, std::vector<WindowInput>>& inputsByMonitor) const;
     [[nodiscard]] bool         offscreenFadeEnabled() const;
+    // offscreen_animation = "smoke": fading previews dissolve into rising smoke.
+    [[nodiscard]] bool         offscreenSmokeEnabled() const;
+    // This preview's native draws currently go through the smoke shader (it is
+    // fading in place and the effect is available), so its fade alpha is not applied.
+    [[nodiscard]] bool         smokeDrawsWindow(const PHLWINDOW& window) const;
+    // Draws one native layer of a smoke preview; false when it was not drawn.
+    bool                       drawSmokeLayer(const PHLWINDOW& window, const PHLMONITOR& monitor, const std::function<void(const CRegion&)>& drawLayer);
+    // fadeInPlaceRect() with offscreen_fade_scale/offscreen_fade_drift; drifts
+    // toward `toward`'s centre, else the centre of the monitor holding the slot.
+    [[nodiscard]] Rect         fadeInPlaceRectFor(const State& state, const Rect& slot, const std::optional<Rect>& toward) const;
+    // open_duration_ms / close_duration_ms.
+    [[nodiscard]] double       animationDurationMs(bool opening) const;
     [[nodiscard]] bool         drawsPreviewBelow(const PHLWINDOW& window) const;
     void                       renderPreviewsBelow(const PHLMONITOR& monitor);
     [[nodiscard]] bool         previewDrawnOnMonitor(const PHLWINDOW& window, const PHLMONITOR& monitor) const;
@@ -745,7 +759,9 @@ class OverviewController {
     [[nodiscard]] const ManagedWindow* managedWindowForWorkspaceTransition(const PHLWINDOW& window) const;
     [[nodiscard]] const ManagedWindow* managedWindowFor(const PHLWINDOW& window) const;
     [[nodiscard]] PHLWINDOW     selectedWindow() const;
-    [[nodiscard]] float        managedPreviewAlphaFor(const PHLWINDOW& window, float fallback = 1.0F) const;
+    // offscreenFade = false leaves out the fade of previews fading in place
+    // (offscreen_animation "fade"/"smoke"): the smoke shader does that itself.
+    [[nodiscard]] float        managedPreviewAlphaFor(const PHLWINDOW& window, float fallback = 1.0F, bool offscreenFade = true) const;
     [[nodiscard]] PHLMONITOR   preferredMonitorForWindow(const PHLWINDOW& window, const State& state) const;
     [[nodiscard]] PHLMONITOR   previewMonitorForWindow(const PHLWINDOW& window) const;
     [[nodiscard]] const FullscreenWorkspaceBackup* fullscreenBackupForWorkspace(const PHLWORKSPACE& workspace) const;
@@ -1123,6 +1139,10 @@ class OverviewController {
     // Set while renderPreviewsBelow() draws hidden-workspace previews ahead of
     // the visible windows; the native passes skip them otherwise.
     bool                     m_drawingPreviewsBelow = false;
+    std::unique_ptr<SmokeEffect> m_smokeEffect;
+    // Set while a smoke layer is drawn into the scratch buffer: the window's nested
+    // draws then go there at full opacity and are not smoked again.
+    bool                     m_smokeLayerActive = false;
     bool                     m_groupLabelPressLatched = false;
     bool                     m_closeCursorOverride = false;     // forcing the "pointer" cursor while hover
     std::optional<std::size_t> m_pressedStripIndex;

@@ -524,6 +524,14 @@ static void registerConfigValues() {
     FLOAT_CONF("window_title_backing", 0.6);
     INT_CONF("group_by_workspace", 0);
     STRING_CONF("offscreen_animation", "slide");
+    FLOAT_CONF("offscreen_fade_scale", 0.9F);
+    FLOAT_CONF("offscreen_fade_drift", 0.0F);
+    INT_CONF("open_duration_ms", 180);
+    INT_CONF("close_duration_ms", 140);
+    FLOAT_CONF("smoke_rise", 0.35F);
+    FLOAT_CONF("smoke_turbulence", 1.0F);
+    FLOAT_CONF("smoke_density", 0.5F);
+    FLOAT_CONF("smoke_grain", 1.0F);
     STRING_CONF("avoid_layers", "");
     STRING_CONF("layout_engine_forceall", "");
     STRING_CONF("layout_engine_all", "");

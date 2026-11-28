@@ -217,6 +217,17 @@ struct WorkspaceSwipeProgress {
 // window's app (matched against appId, case-insensitively), and for code
 // editors (VSCodium/Code) keeps only the project segment before the app name.
 [[nodiscard]] std::string                shortWindowTitle(std::string_view title, std::string_view appId);
+// offscreen_animation = "fade"/"smoke": the rect a preview of an off-screen
+// workspace zooms from (opening) or to (closing). The slot is scaled by `scale`
+// around its centre, and that centre moves `drift` (0..1) of the way toward
+// (anchorX, anchorY).
+[[nodiscard]] Rect                       fadeInPlaceRect(const Rect& slot, double scale, double drift, double anchorX, double anchorY);
+// offscreen_animation = "smoke": how far a preview has dissolved (0 intact,
+// 1 gone) at overview openness `visual`. The overview eases its openness
+// cubically (in when closing, out when opening); the cube root undoes that, so
+// the smoke advances at an even pace through an animation instead of bunching
+// up at its end.
+[[nodiscard]] double                     smokeDissolveProgress(double visual);
 [[nodiscard]] std::optional<std::string>     legacyFullscreenDispatcherArguments(std::string_view mode, std::string_view action);
 [[nodiscard]] Rect                       lerpRect(const Rect& from, const Rect& to, double t);
 [[nodiscard]] Rect                       gestureIncomingWorkspaceEndpoint(const Rect& live, double renderOffsetX, double renderOffsetY);

@@ -93,10 +93,12 @@
 #include <hyprland/src/render/decorations/CHyprDropShadowDecoration.hpp>
 #include <hyprland/src/render/pass/BorderPassElement.hpp>
 #include <hyprland/src/render/pass/PassElement.hpp>
+#include <hyprland/src/render/pass/TransformedWindowPassElement.hpp>
 #include <hyprutils/math/Region.hpp>
 
 #include "overview_logic.hpp"
 #include "render_context.hpp"
+#include "smoke_effect.hpp"
 #include "decoration_gradient.hpp"
 #include "action_hooks.hpp"
 #include "private_debug_log.hpp"
@@ -2415,6 +2417,7 @@ OverviewController::~OverviewController() {
     stopSearchInput();
     setDamageTrackingOverride(false);
     destroyGaussianBlurPipeline();
+    m_smokeEffect.reset();
     clearToggleSwitchReleasePollTimer();
     clearPickLabelPrefixState();
     clearRegisteredTrackpadGestures();
@@ -4706,17 +4709,51 @@ void OverviewController::rendererDrawElementHook(void* rendererThisptr, WP<IPass
 
     const ScopedFlag viewflowShadow(m_drawingViewflowShadow, element && element->passName() &&
         std::string_view(element->passName()) == "Viewflow Mac simulated shadow");
+
+    // offscreen_animation = "smoke": Hyprland draws a window through a transformed-
+    // window element (its surfaces go into a window-sized work buffer, which is then
+    // drawn at the window's place), so the smoke wraps that whole element in output
+    // coordinates. Its nested surface draws below then only drop the fade alpha.
+    if (element && element->type() == EK_TRANSFORMED_WINDOW && !m_smokeLayerActive && !nativeWindowRenderActive() && isVisible()) {
+        const auto* transformed = dynamic_cast<CTransformedWindowPassElement*>(element.get());
+        const auto  window = transformed ? transformed->m_data.window.lock() : PHLWINDOW{};
+        const auto  monitor = renderContext().m_data.pMonitor.lock();
+        if (window && monitor && ownsMonitor(monitor) && smokeDrawsWindow(window) && previewDrawnOnMonitor(window, monitor)) {
+            const ScopedFlag smoking(m_smokeLayerActive, true);
+            if (drawSmokeLayer(window, monitor, [&](const CRegion& layerDamage) { m_rendererDrawElementOriginal(rendererThisptr, renderContext(), element, layerDamage); }))
+                return;
+        }
+    }
+
     auto* renderData = surfaceRenderDataMutable(element.get());
     auto  monitor = renderData ? renderData->pMonitor.lock() : PHLMONITOR{};
     if (!nativeWindowRenderActive() && renderData && renderData->pWindow && monitor && isVisible() && ownsMonitor(monitor) &&
         shouldApplyOverviewTransform(renderData->pWindow) && previewDrawnOnMonitor(renderData->pWindow, monitor)) {
         const float savedAlpha = renderData->alpha;
         const float savedFadeAlpha = renderData->fadeAlpha;
-        renderData->alpha = managedPreviewAlphaFor(renderData->pWindow, savedAlpha);
         if (!isWindowFadingOut(renderData->pWindow))
             renderData->fadeAlpha = 1.0F;
 
-        m_rendererDrawElementOriginal(rendererThisptr, renderContext(), element, damage);
+        // offscreen_animation = "smoke": the smoke shader does the fading. Inside a
+        // smoked transformed window (above) the surface only drops its fade alpha;
+        // a window Hyprland draws directly, in output coordinates, is smoked here.
+        // Its border and shadow still fade as before.
+        bool smoked = false;
+        if (m_smokeLayerActive) {
+            renderData->alpha = managedPreviewAlphaFor(renderData->pWindow, savedAlpha, false);
+            m_rendererDrawElementOriginal(rendererThisptr, renderContext(), element, damage);
+            smoked = true;
+        } else if (smokeDrawsWindow(renderData->pWindow) && !renderContext().m_data.renderingTransformedSource) {
+            const ScopedFlag smoking(m_smokeLayerActive, true);
+            renderData->alpha = managedPreviewAlphaFor(renderData->pWindow, savedAlpha, false);
+            smoked = drawSmokeLayer(renderData->pWindow, monitor, [&](const CRegion& layerDamage) {
+                m_rendererDrawElementOriginal(rendererThisptr, renderContext(), element, layerDamage);
+            });
+        }
+        if (!smoked) {
+            renderData->alpha = managedPreviewAlphaFor(renderData->pWindow, savedAlpha);
+            m_rendererDrawElementOriginal(rendererThisptr, renderContext(), element, damage);
+        }
         renderData->alpha = savedAlpha;
         renderData->fadeAlpha = savedFadeAlpha;
         return;
@@ -5466,7 +5503,49 @@ void OverviewController::renderPreviewsBelow(const PHLMONITOR& monitor) {
 }
 
 bool OverviewController::offscreenFadeEnabled() const {
-    return asciiLowerCopy(getConfigString(m_handle, "plugin:hymission:offscreen_animation", "slide")) == "fade";
+    // "smoke" lays previews out like "fade"; only their drawing differs.
+    const auto mode = asciiLowerCopy(getConfigString(m_handle, "plugin:hymission:offscreen_animation", "slide"));
+    return mode == "fade" || mode == "smoke";
+}
+
+bool OverviewController::offscreenSmokeEnabled() const {
+    return asciiLowerCopy(getConfigString(m_handle, "plugin:hymission:offscreen_animation", "slide")) == "smoke";
+}
+
+bool OverviewController::smokeDrawsWindow(const PHLWINDOW& window) const {
+    if (!window || m_stripPreviewContext.active || m_stripSnapshotRenderDepth > 0 || renderContext().m_renderingSnapshot)
+        return false;
+    if (m_smokeEffect && !m_smokeEffect->available())
+        return false;
+    const auto* managed = managedWindowFor(window);
+    return managed && managed->fadeInPlace && offscreenSmokeEnabled();
+}
+
+bool OverviewController::drawSmokeLayer(const PHLWINDOW& window, const PHLMONITOR& monitor, const std::function<void(const CRegion&)>& drawLayer) {
+    const auto* managed = managedWindowFor(window);
+    if (!managed || !monitor)
+        return false;
+    const double progress = smokeDissolveProgress(visualProgress());
+    if (progress <= 0.001)
+        return false; // intact: the native draw is identical and cheaper
+    if (progress >= 0.999)
+        return true; // fully dissolved: nothing left to draw
+    if (!m_smokeEffect)
+        m_smokeEffect = std::make_unique<SmokeEffect>();
+    const Rect preview = previewRenderRectFor(window, *managed);
+    // A stable per-window seed, so each window breaks up differently.
+    const auto address = reinterpret_cast<std::uintptr_t>(window.get());
+    const auto seed = static_cast<float>((address >> 4) % 997) * 0.1F;
+    const SmokeEffect::Params params{
+        .rect = CBox{preview.x - monitor->m_position.x, preview.y - monitor->m_position.y, preview.width, preview.height}.scale(monitor->m_scale),
+        .progress = static_cast<float>(progress),
+        .seed = seed,
+        .rise = static_cast<float>(getConfigFloat(m_handle, "plugin:hymission:smoke_rise", 0.35, 0.0, 4.0)),
+        .turbulence = static_cast<float>(getConfigFloat(m_handle, "plugin:hymission:smoke_turbulence", 1.0, 0.0, 4.0)),
+        .density = static_cast<float>(getConfigFloat(m_handle, "plugin:hymission:smoke_density", 0.5, 0.0, 1.0)),
+        .grain = static_cast<float>(getConfigFloat(m_handle, "plugin:hymission:smoke_grain", 1.0, 0.2, 5.0)),
+    };
+    return m_smokeEffect->draw(monitor, params, drawLayer);
 }
 
 void OverviewController::spreadWorkspacesAcrossMonitors(State& state, std::unordered_map<MONITORID, std::vector<WindowInput>>& inputsByMonitor) const {
@@ -9077,7 +9156,7 @@ PHLWINDOW OverviewController::selectedWindow() const {
     return m_state.windows[*m_state.selectedIndex].window;
 }
 
-float OverviewController::managedPreviewAlphaFor(const PHLWINDOW& window, float fallback) const {
+float OverviewController::managedPreviewAlphaFor(const PHLWINDOW& window, float fallback, bool offscreenFade) const {
     const auto* managed = managedWindowFor(window);
     // preview_opaque drops the active/inactive opacity channel (inactive_opacity
     // and opacity rules) so previews are not see-through over a blurred
@@ -9098,7 +9177,7 @@ float OverviewController::managedPreviewAlphaFor(const PHLWINDOW& window, float 
         const double span = std::clamp(getConfigFloat(m_handle, "plugin:hymission:hidden_special_fade", 0.66, 0.05, 1.0), 0.05, 1.0);
         alpha *= static_cast<float>(clampUnit((visualProgress() - (1.0 - span)) / span));
     }
-    if (managed && window && managed->fadeInPlace) {
+    if (managed && window && managed->fadeInPlace && offscreenFade) {
         const double raw = clampUnit(visualProgress() / 0.8);
         alpha *= static_cast<float>(raw * raw * (3.0 - 2.0 * raw));
     }
@@ -9366,10 +9445,40 @@ Rect OverviewController::offscreenAnimationEndpointFor(const ManagedWindow& wind
     return moveRectOutsideBoundsAlongDirection(baseRect, bounds, direction.x, direction.y);
 }
 
-// offscreen_animation = "fade": the rect a fading preview zooms from / to.
-static Rect fadeInPlaceRect(const Rect& slot) {
-    constexpr double scale = 0.9;
-    return makeRect(slot.centerX() - slot.width * scale / 2.0, slot.centerY() - slot.height * scale / 2.0, slot.width * scale, slot.height * scale);
+// offscreen_animation = "fade"/"smoke": the rect a fading preview zooms from / to.
+// offscreen_fade_scale sizes it (0.9: a slight shrink; above 1 it grows toward
+// the viewer); offscreen_fade_drift moves it toward the window that is picked
+// when closing, otherwise toward the centre of its monitor.
+Rect OverviewController::fadeInPlaceRectFor(const State& state, const Rect& slot, const std::optional<Rect>& toward) const {
+    const double scale = getConfigFloat(m_handle, "plugin:hymission:offscreen_fade_scale", 0.9, 0.05, 4.0);
+    const double drift = getConfigFloat(m_handle, "plugin:hymission:offscreen_fade_drift", 0.0, 0.0, 1.0);
+    double anchorX = slot.centerX();
+    double anchorY = slot.centerY();
+    const auto onMonitor = [](const PHLMONITOR& monitor, double x, double y) {
+        return monitor && x >= monitor->m_position.x && y >= monitor->m_position.y && x < monitor->m_position.x + monitor->m_size.x &&
+            y < monitor->m_position.y + monitor->m_size.y;
+    };
+    PHLMONITOR home;
+    for (const auto& monitor : state.participatingMonitors) {
+        if (onMonitor(monitor, slot.centerX(), slot.centerY())) {
+            home = monitor;
+            break;
+        }
+    }
+    if (toward && (!home || onMonitor(home, toward->centerX(), toward->centerY()))) {
+        anchorX = toward->centerX();
+        anchorY = toward->centerY();
+    } else if (home) {
+        anchorX = home->m_position.x + home->m_size.x / 2.0;
+        anchorY = home->m_position.y + home->m_size.y / 2.0;
+    }
+    return fadeInPlaceRect(slot, scale, drift, anchorX, anchorY);
+}
+
+double OverviewController::animationDurationMs(bool opening) const {
+    const long milliseconds = opening ? getConfigInt(m_handle, "plugin:hymission:open_duration_ms", static_cast<long>(OPEN_DURATION_MS))
+                                      : getConfigInt(m_handle, "plugin:hymission:close_duration_ms", static_cast<long>(CLOSE_DURATION_MS));
+    return static_cast<double>(std::clamp(milliseconds, 30L, 5000L));
 }
 
 void OverviewController::applyOffscreenOpenAnimationEndpoints(State& state) const {
@@ -9383,7 +9492,7 @@ void OverviewController::applyOffscreenOpenAnimationEndpoints(State& state) cons
 
         if (fade) {
             window.fadeInPlace = true;
-            window.naturalGlobal = fadeInPlaceRect(window.targetGlobal);
+            window.naturalGlobal = fadeInPlaceRectFor(state, window.targetGlobal, std::nullopt);
             window.exitGlobal = window.naturalGlobal;
             continue;
         }
@@ -9414,12 +9523,21 @@ void OverviewController::applyOffscreenExitAnimationEndpoints(State& state, cons
 
         // Recomputed for the exit: the picked window's workspace becomes
         // visible (it flies home) and the old one's windows fade out instead.
+        // Their rects are set below, once the picked window's exit is known.
         if (fade) {
             window.fadeInPlace = true;
-            window.exitGlobal = fadeInPlaceRect(window.targetGlobal);
             continue;
         }
         window.exitGlobal = offscreenAnimationEndpointFor(window, window.exitGlobal, activeWorkspaceOverride);
+    }
+    std::optional<Rect> picked;
+    for (const auto& window : state.windows) {
+        if (state.pendingExitFocus && window.window == state.pendingExitFocus && !window.fadeInPlace)
+            picked = window.exitGlobal;
+    }
+    for (auto& window : state.windows) {
+        if (window.fadeInPlace)
+            window.exitGlobal = fadeInPlaceRectFor(state, window.targetGlobal, picked);
     }
 }
 
@@ -12953,7 +13071,7 @@ void OverviewController::updateAnimation() {
     }
 
     const auto elapsed = std::chrono::duration<double, std::milli>(now - m_state.animationStart).count();
-    const double duration = m_state.phase == Phase::Opening ? OPEN_DURATION_MS : CLOSE_DURATION_MS;
+    const double duration = animationDurationMs(m_state.phase == Phase::Opening);
 
     m_state.animationProgress = clampUnit(elapsed / duration);
     if (debugLogsEnabled()) {

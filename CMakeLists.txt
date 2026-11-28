@@ -42,6 +42,7 @@ add_library(hymission SHARED
   src/stage_logic.cpp
   src/stage_controller.cpp
   src/stage_edge_effect.cpp
+  src/smoke_effect.cpp
   src/tiles_controller.cpp
   src/hook_broker.cpp
   src/tiles_logic.cpp

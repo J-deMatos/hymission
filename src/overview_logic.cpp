@@ -777,6 +777,22 @@ std::string shortWindowTitle(std::string_view title, std::string_view appId) {
     return std::string(trimAsciiWhitespace(base));
 }
 
+Rect fadeInPlaceRect(const Rect& slot, double scale, double drift, double anchorX, double anchorY) {
+    scale = std::isfinite(scale) ? std::clamp(scale, 0.05, 4.0) : 0.9;
+    drift = std::isfinite(drift) ? std::clamp(drift, 0.0, 1.0) : 0.0;
+    const double centerX = slot.centerX() + (anchorX - slot.centerX()) * drift;
+    const double centerY = slot.centerY() + (anchorY - slot.centerY()) * drift;
+    const double width = slot.width * scale;
+    const double height = slot.height * scale;
+    return Rect{.x = centerX - width / 2.0, .y = centerY - height / 2.0, .width = width, .height = height};
+}
+
+double smokeDissolveProgress(double visual) {
+    if (!std::isfinite(visual))
+        return 0.0;
+    return std::cbrt(1.0 - std::clamp(visual, 0.0, 1.0));
+}
+
 std::optional<std::string> legacyFullscreenDispatcherArguments(std::string_view mode, std::string_view action) {
     mode = trimAsciiWhitespace(mode);
     action = trimAsciiWhitespace(action);

@@ -484,6 +484,23 @@ int main() {
                  "reverse-DNS app ids match by their last component");
     ok &= expect(shortWindowTitle("vim - notes", "Alacritty") == "vim - notes", "a trailing segment that is not the app name stays");
     ok &= expect(shortWindowTitle("Alacritty", "Alacritty") == "Alacritty", "titles without a separator stay");
+    {
+        const Rect slot{.x = 100.0, .y = 200.0, .width = 400.0, .height = 300.0};
+        const Rect same = fadeInPlaceRect(slot, 0.9, 0.0, 0.0, 0.0);
+        ok &= expect(closeEnough(same.width, 360.0) && closeEnough(same.height, 270.0) && closeEnough(same.centerX(), 300.0) && closeEnough(same.centerY(), 350.0),
+                     "fade rect should keep the default 0.9 shrink around the slot centre without drift");
+        const Rect drifted = fadeInPlaceRect(slot, 0.5, 0.25, 700.0, 750.0);
+        ok &= expect(closeEnough(drifted.width, 200.0) && closeEnough(drifted.height, 150.0) && closeEnough(drifted.centerX(), 400.0) && closeEnough(drifted.centerY(), 450.0),
+                     "fade rect drift should move the centre a quarter of the way to the anchor");
+        const Rect clamped = fadeInPlaceRect(slot, 0.6, 3.0, 700.0, 750.0);
+        ok &= expect(closeEnough(clamped.centerX(), 700.0) && closeEnough(clamped.centerY(), 750.0), "fade rect drift should stop at the anchor");
+        const Rect invalid = fadeInPlaceRect(slot, std::nan(""), std::nan(""), 0.0, 0.0);
+        ok &= expect(closeEnough(invalid.width, 360.0) && closeEnough(invalid.centerX(), 300.0), "fade rect should fall back to the defaults for invalid values");
+    }
+    ok &= expect(closeEnough(smokeDissolveProgress(1.0), 0.0) && closeEnough(smokeDissolveProgress(0.0), 1.0), "smoke should be intact when open and gone when closed");
+    ok &= expect(closeEnough(smokeDissolveProgress(1.0 - std::pow(0.5, 3.0)), 0.5), "smoke progress should undo the cubic easing");
+    ok &= expect(closeEnough(smokeDissolveProgress(-1.0), 1.0) && closeEnough(smokeDissolveProgress(2.0), 0.0) && closeEnough(smokeDissolveProgress(std::nan("")), 0.0),
+                 "smoke progress should clamp out-of-range openness");
     ok &= expect(!parseToggleArguments("reverse,reverse").has_value(), "toggle arguments should reject duplicate direction values");
     ok &= expect(!parseToggleArguments("forceall,").has_value(), "toggle arguments should reject empty trailing values");
     ok &= expect(legacyFullscreenDispatcherArguments("", "") == std::optional<std::string>{"0 toggle"},
