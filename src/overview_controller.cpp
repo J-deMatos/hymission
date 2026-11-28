@@ -4517,7 +4517,7 @@ void OverviewController::renderOverviewShadowForRect(const PHLWINDOW& window, co
     const auto& realShadowColors = gradient->current.m_colors;
     if (realShadowColors.empty())
         return;
-    const CHyprColor shadowColor = realShadowColors.front();
+    CHyprColor shadowColor = realShadowColors.front();
     if (shadowColor == CHyprColor(0, 0, 0, 0))
         return;
 
@@ -4525,7 +4525,11 @@ void OverviewController::renderOverviewShadowForRect(const PHLWINDOW& window, co
     static auto PSHADOWSCALE = CConfigValue<Config::FLOAT>("decoration:shadow:scale");
     static auto PSHADOWOFFSET = CConfigValue<Config::VEC2>("decoration:shadow:offset");
 
-    const double shadowRange = std::max(0.0, static_cast<double>(*PSHADOWSIZE) * decorationScale);
+    // pick_lift: mid-flight the picked window's shadow grows, darkens and drops,
+    // so the window seems to rise toward the viewer and settle as it lands.
+    const double lift = pickLiftFor(window);
+    shadowColor.a = std::min(1.0, shadowColor.a * (1.0 + 0.8 * lift));
+    const double shadowRange = std::max(0.0, static_cast<double>(*PSHADOWSIZE) * decorationScale) * (1.0 + 1.5 * lift);
     if (shadowRange <= 0.0)
         return;
 
@@ -4536,7 +4540,7 @@ void OverviewController::renderOverviewShadowForRect(const PHLWINDOW& window, co
     const float  shadowScale = static_cast<float>(finiteConfig(*PSHADOWSCALE, 1.0, 0.0, 1.0));
     shadowBox.scaleFromCenter(shadowScale);
     const auto shadowOffset = *PSHADOWOFFSET;
-    shadowBox.translate(Vector2D{shadowOffset.x * decorationScale * renderScale, shadowOffset.y * decorationScale * renderScale});
+    shadowBox.translate(Vector2D{shadowOffset.x * decorationScale * renderScale, (shadowOffset.y + 14.0 * lift) * decorationScale * renderScale});
 
     if (shadowBox.width < 1 || shadowBox.height < 1)
         return;
@@ -5560,6 +5564,64 @@ bool OverviewController::smokeDrawsWindow(const PHLWINDOW& window) const {
         return false;
     const auto* managed = managedWindowFor(window);
     return managed && managed->fadeInPlace && offscreenSmokeEnabled();
+}
+
+PHLWINDOW OverviewController::closingPickedWindow() const {
+    if (m_gestureSession.active)
+        return m_gestureSession.opening ? PHLWINDOW{} : resolveGestureCloseFocus();
+    if (m_state.phase == Phase::Closing || m_state.phase == Phase::ClosingSettle)
+        return m_state.pendingExitFocus;
+    return {};
+}
+
+std::optional<double> OverviewController::closingProgress() const {
+    if (m_gestureSession.active) {
+        if (m_gestureSession.opening)
+            return std::nullopt;
+        return 1.0 - clampUnit(m_gestureSession.openness);
+    }
+    if (m_state.phase == Phase::Closing)
+        return smokeDissolveProgress(m_state.animationFromVisual, m_state.animationToVisual, m_state.animationProgress);
+    return std::nullopt;
+}
+
+std::optional<double> OverviewController::pickedCloseVisual(const ManagedWindow& window) const {
+    if (m_gestureSession.active || m_state.phase != Phase::Closing || window.fadeInPlace || !window.window || window.window != m_state.pendingExitFocus)
+        return std::nullopt;
+    const auto easing = parsePickEasing(getConfigString(m_handle, "plugin:hymission:pick_easing", "in"));
+    if (easing == PickEasing::In)
+        return std::nullopt; // the overview's own curve, as before
+    const double overshoot = getConfigFloat(m_handle, "plugin:hymission:pick_overshoot", 0.03, 0.0, 0.5);
+    const double travel = pickTravel(easing, m_state.animationProgress, overshoot);
+    return m_state.animationFromVisual + (m_state.animationToVisual - m_state.animationFromVisual) * travel;
+}
+
+double OverviewController::pickLiftFor(const PHLWINDOW& window) const {
+    const double lift = getConfigFloat(m_handle, "plugin:hymission:pick_lift", 0.0, 0.0, 3.0);
+    if (lift <= 0.0 || !window || window != closingPickedWindow())
+        return 0.0;
+    double visual = visualProgress();
+    if (const auto* managed = managedWindowFor(window))
+        visual = pickedCloseVisual(*managed).value_or(visual);
+    return lift * midTripBump(1.0 - visual);
+}
+
+double OverviewController::closeDipAmount(const ManagedWindow& window) const {
+    const double dim = getConfigFloat(m_handle, "plugin:hymission:close_others_dim", 0.0, 0.0, 1.0);
+    if (dim <= 0.0 || window.fadeInPlace || !window.window)
+        return 0.0;
+    const auto closing = closingProgress();
+    if (!closing || window.window == closingPickedWindow())
+        return 0.0;
+    return dim * midTripBump(*closing);
+}
+
+Rect OverviewController::withCloseDip(const ManagedWindow& window, const Rect& rect) const {
+    const double dip = closeDipAmount(window);
+    if (dip <= 0.0)
+        return rect;
+    const double scale = 1.0 - 0.08 * dip;
+    return makeRect(rect.centerX() - rect.width * scale / 2.0, rect.centerY() - rect.height * scale / 2.0, rect.width * scale, rect.height * scale);
 }
 
 double OverviewController::smokeProgress() const {
@@ -9217,8 +9279,14 @@ float OverviewController::managedPreviewAlphaFor(const PHLWINDOW& window, float 
     // and opacity rules) so previews are not see-through over a blurred
     // backdrop; overview-owned fades below still apply.
     const bool opaque = getConfigInt(m_handle, "plugin:hymission:preview_opaque", 0) != 0;
-    float alpha = managed && window ? managed->previewAlphaWithoutActive *
-        (opaque ? 1.0F : std::clamp(window->presentation().alphaValue(Desktop::View::WINDOW_ALPHA_ACTIVE), 0.0F, 1.0F)) : fallback;
+    float      opacity = window ? std::clamp(window->presentation().alphaValue(Desktop::View::WINDOW_ALPHA_ACTIVE), 0.0F, 1.0F) : 1.0F;
+    // preview_opaque_fade: blend from the window's real opacity while opening and
+    // back to it while closing, instead of switching at the ends.
+    if (opaque)
+        opacity = getConfigInt(m_handle, "plugin:hymission:preview_opaque_fade", 0) != 0 ? opacity + (1.0F - opacity) * static_cast<float>(visualProgress()) : 1.0F;
+    float alpha = managed && window ? managed->previewAlphaWithoutActive * opacity : fallback;
+    if (managed)
+        alpha *= static_cast<float>(1.0 - 0.6 * closeDipAmount(*managed));
     // A hidden special workspace (e.g. the scratchpad) is hidden again at
     // teardown (unless a Shift-pick revealed it: then it is active and its
     // previews stay opaque), so its previews fade with the overview instead of flying back
@@ -10872,7 +10940,7 @@ Rect OverviewController::currentPreviewRect(const ManagedWindow& window) const {
     if (m_gestureSession.active) {
         if (m_gestureSession.opening)
             return lerpRect(window.stageOpeningGlobal.value_or(window.naturalGlobal), window.targetGlobal, visualProgress());
-        return lerpRect(window.exitGlobal, window.targetGlobal, visualProgress());
+        return withCloseDip(window, lerpRect(window.exitGlobal, window.targetGlobal, visualProgress()));
     }
 
     switch (m_state.phase) {
@@ -10885,7 +10953,9 @@ Rect OverviewController::currentPreviewRect(const ManagedWindow& window) const {
         case Phase::ClosingSettle:
             return lerpRect(window.exitGlobal, window.targetGlobal, visualProgress());
         case Phase::Closing:
-            return lerpRect(window.exitGlobal, window.targetGlobal, visualProgress());
+            if (const auto picked = pickedCloseVisual(window))
+                return lerpRectUnclamped(window.exitGlobal, window.targetGlobal, *picked);
+            return withCloseDip(window, lerpRect(window.exitGlobal, window.targetGlobal, visualProgress()));
         case Phase::Inactive:
             return window.naturalGlobal;
     }
@@ -14402,7 +14472,18 @@ void OverviewController::renderWindowTitle(std::size_t index, double progress, c
     const double above = size.y + padY + gap;
     const bool   inside = slot.y - above - padY < headerBottom;
     const Rect   preview = rectToMonitorRenderLocal(currentPreviewRect(managed), renderMonitor);
-    const Rect   title = makeRect(preview.x + padX, inside ? preview.y + padY + gap : preview.y - above, size.x, size.y);
+    // window_title_exit = "rise": while closing, titles drift up and are gone a
+    // third of the way through (a smoke layer's title dissolves instead).
+    double rise = 0.0;
+    if (asciiLowerCopy(getConfigString(m_handle, "plugin:hymission:window_title_exit", "fade")) == "rise" &&
+        !(m_smokeLayerActive && m_smokeLayerWindow.lock() == managed.window)) {
+        if (const auto closing = closingProgress()) {
+            const double gone = clampUnit(*closing / 0.35);
+            progress = std::min(progress, 1.0 - gone * gone * (3.0 - 2.0 * gone));
+            rise = (1.0 - std::pow(1.0 - gone, 3.0)) * scaleLengthForRender(renderMonitor, 28.0);
+        }
+    }
+    const Rect   title = makeRect(preview.x + padX, (inside ? preview.y + padY + gap : preview.y - above) - rise, size.x, size.y);
     // Follow the preview's own fades (e.g. the hidden scratchpad) as well as
     // the overview's.
     const double windowAlpha = std::clamp(static_cast<double>(managedPreviewAlphaFor(managed.window, 1.0F)), 0.0, 1.0);

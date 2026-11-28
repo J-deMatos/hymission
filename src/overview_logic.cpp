@@ -777,6 +777,52 @@ std::string shortWindowTitle(std::string_view title, std::string_view appId) {
     return std::string(trimAsciiWhitespace(base));
 }
 
+PickEasing parsePickEasing(std::string_view value) {
+    std::string lower(trimAsciiWhitespace(value));
+    for (auto& ch : lower)
+        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    if (lower == "out")
+        return PickEasing::Out;
+    if (lower == "spring")
+        return PickEasing::Spring;
+    return PickEasing::In;
+}
+
+double pickTravel(PickEasing easing, double timeProgress, double overshoot) {
+    const double t = std::isfinite(timeProgress) ? std::clamp(timeProgress, 0.0, 1.0) : 1.0;
+    switch (easing) {
+        case PickEasing::In: return t * t * t;
+        case PickEasing::Out: return 1.0 - std::pow(1.0 - t, 3.0);
+        case PickEasing::Spring: {
+            // easeOutBack: 1 + c3 (t-1)^3 + c1 (t-1)^2 with c3 = c1 + 1. Its peak
+            // overshoot is 4 c1^3 / (27 c3^2); solve for c1 by bisection.
+            const double target = std::isfinite(overshoot) ? std::clamp(overshoot, 0.0, 0.5) : 0.0;
+            double       low = 0.0, high = 20.0;
+            for (int i = 0; i < 60; ++i) {
+                const double mid = (low + high) / 2.0;
+                (4.0 * mid * mid * mid / (27.0 * (mid + 1.0) * (mid + 1.0)) < target ? low : high) = mid;
+            }
+            const double c1 = (low + high) / 2.0;
+            const double u = t - 1.0;
+            return 1.0 + (c1 + 1.0) * u * u * u + c1 * u * u;
+        }
+    }
+    return t;
+}
+
+Rect lerpRectUnclamped(const Rect& from, const Rect& to, double t) {
+    if (!std::isfinite(t))
+        t = 1.0;
+    return Rect{.x = from.x + (to.x - from.x) * t, .y = from.y + (to.y - from.y) * t, .width = from.width + (to.width - from.width) * t,
+                .height = from.height + (to.height - from.height) * t};
+}
+
+double midTripBump(double t) {
+    if (!std::isfinite(t))
+        return 0.0;
+    return std::sin(M_PI * std::clamp(t, 0.0, 1.0));
+}
+
 Rect fadeInPlaceRect(const Rect& slot, double scale, double drift, double anchorX, double anchorY) {
     scale = std::isfinite(scale) ? std::clamp(scale, 0.05, 4.0) : 0.9;
     drift = std::isfinite(drift) ? std::clamp(drift, 0.0, 1.0) : 0.0;

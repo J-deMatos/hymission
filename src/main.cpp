@@ -532,6 +532,12 @@ static void registerConfigValues() {
     FLOAT_CONF("smoke_turbulence", 1.0F);
     FLOAT_CONF("smoke_density", 0.5F);
     FLOAT_CONF("smoke_grain", 1.0F);
+    STRING_CONF("pick_easing", "in");
+    FLOAT_CONF("pick_overshoot", 0.03F);
+    FLOAT_CONF("pick_lift", 0.0F);
+    INT_CONF("preview_opaque_fade", 0);
+    FLOAT_CONF("close_others_dim", 0.0F);
+    STRING_CONF("window_title_exit", "fade");
     STRING_CONF("avoid_layers", "");
     STRING_CONF("layout_engine_forceall", "");
     STRING_CONF("layout_engine_all", "");

@@ -64,3 +64,18 @@ signal) nor through a direct g_pInputManager->onSwipe* variant, with the
 gesture registered after config reloads and with MOD2; raw swipe events did
 reach the event bus. Not pursued further; the swipe path is unverified in a
 compositor and needs a check on a real touchpad.
+
+Picked-window options (same day), all defaulting to the old behaviour and all
+following a closing swipe: pick_easing ("in" = shared curve, "out", "spring"
+easeOutBack with pick_overshoot solved for its peak; pickTravel, unit-tested;
+lerpRectUnclamped lets the overshoot pass the desktop rect), pick_lift (shadow
+range x(1+1.5L), offset +14L px, colour alpha x(1+0.8L), L = lift x
+midTripBump), preview_opaque_fade (preview_opaque blends from/to the real
+active-channel opacity with openness), close_others_dim (other on-screen
+windows shrink by up to 8% and dim by up to 60% of dim x midTripBump of the
+linear close progress) and window_title_exit = "rise" (titles drift up 28 px
+and are gone a third of the way through). closingPickedWindow() is the
+confirmed exit focus while closing and resolveGestureCloseFocus() during a
+closing swipe. Nested check, 3 s close: new options vs defaults land on the
+same final frame; picked window glides in early, titles gone by a third, the
+other window dims and becomes see-through, then lands normal. CTest 18/18.

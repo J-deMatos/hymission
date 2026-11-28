@@ -229,6 +229,23 @@ struct WorkspaceSwipeProgress {
 // motion, and it starts exactly where a trackpad swipe left it. During a swipe
 // pass the current openness as both ends: the smoke then follows the fingers.
 [[nodiscard]] double                     smokeDissolveProgress(double fromVisual, double toVisual, double timeProgress);
+// pick_easing: how the window picked on close travels home. In (the overview's
+// own close curve) starts slow and lands fast; Out starts fast and glides in;
+// Spring glides in, overshoots slightly and settles.
+enum class PickEasing {
+    In,
+    Out,
+    Spring,
+};
+[[nodiscard]] PickEasing                 parsePickEasing(std::string_view value); // unknown values: In
+// Share of the trip home (0 = preview slot, 1 = desktop place) after `timeProgress`
+// (0..1) of the close. Spring peaks at 1 + overshoot and ends at exactly 1.
+[[nodiscard]] double                     pickTravel(PickEasing easing, double timeProgress, double overshoot);
+// lerpRect without clamping t, so an overshoot carries past `to`.
+[[nodiscard]] Rect                       lerpRectUnclamped(const Rect& from, const Rect& to, double t);
+// 0 at both ends of a trip, 1 halfway (sin(pi t), t clamped to 0..1): effects
+// that peak mid-flight and leave nothing behind when it lands.
+[[nodiscard]] double                     midTripBump(double t);
 [[nodiscard]] std::optional<std::string>     legacyFullscreenDispatcherArguments(std::string_view mode, std::string_view action);
 [[nodiscard]] Rect                       lerpRect(const Rect& from, const Rect& to, double t);
 [[nodiscard]] Rect                       gestureIncomingWorkspaceEndpoint(const Rect& live, double renderOffsetX, double renderOffsetY);

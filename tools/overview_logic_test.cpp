@@ -504,6 +504,28 @@ int main() {
     ok &= expect(closeEnough(smokeDissolveProgress(0.6, 0.6, 0.0), 0.4) && closeEnough(smokeDissolveProgress(0.6, 0.0, 0.0), 0.4) &&
                      closeEnough(smokeDissolveProgress(0.6, 0.0, 0.5), 0.7) && closeEnough(smokeDissolveProgress(0.6, 1.0, 1.0), 0.0),
                  "smoke should follow a swipe and continue from where it was released");
+    ok &= expect(parsePickEasing(" Spring ") == PickEasing::Spring && parsePickEasing("out") == PickEasing::Out && parsePickEasing("bogus") == PickEasing::In,
+                 "pick easing should parse case-insensitively and default to in");
+    ok &= expect(closeEnough(pickTravel(PickEasing::In, 0.5, 0.0), 0.125) && closeEnough(pickTravel(PickEasing::Out, 0.5, 0.0), 0.875),
+                 "in and out should be the cubic curves");
+    for (const auto easing : {PickEasing::In, PickEasing::Out, PickEasing::Spring}) {
+        ok &= expect(closeEnough(pickTravel(easing, 0.0, 0.03), 0.0) && closeEnough(pickTravel(easing, 1.0, 0.03), 1.0), "every pick easing should start at 0 and land at 1");
+    }
+    {
+        double peak = 0.0;
+        for (int i = 0; i <= 1000; ++i)
+            peak = std::max(peak, pickTravel(PickEasing::Spring, i / 1000.0, 0.03));
+        ok &= expect(std::abs(peak - 1.03) < 1e-3, "spring should overshoot by the requested share of the trip");
+        ok &= expect(closeEnough(pickTravel(PickEasing::Spring, 0.7, 0.0), pickTravel(PickEasing::Out, 0.7, 0.0), 1e-6),
+                     "spring without overshoot should be the ease-out curve");
+    }
+    {
+        const Rect a{.x = 0.0, .y = 0.0, .width = 100.0, .height = 50.0};
+        const Rect b{.x = 100.0, .y = 100.0, .width = 300.0, .height = 150.0};
+        ok &= expectRect(lerpRectUnclamped(a, b, 1.1), Rect{.x = 110.0, .y = 110.0, .width = 320.0, .height = 160.0}, "unclamped lerp should extrapolate past the target");
+    }
+    ok &= expect(closeEnough(midTripBump(0.0), 0.0) && closeEnough(midTripBump(1.0), 0.0, 1e-12) && closeEnough(midTripBump(0.5), 1.0) && closeEnough(midTripBump(2.0), 0.0, 1e-12),
+                 "the mid-trip bump should vanish at both ends and peak halfway");
     ok &= expect(closeEnough(smokeDissolveProgress(2.0, -1.0, 2.0), 1.0) && closeEnough(smokeDissolveProgress(std::nan(""), 0.0, 0.0), 0.0),
                  "smoke progress should clamp out-of-range values");
     ok &= expect(!parseToggleArguments("reverse,reverse").has_value(), "toggle arguments should reject duplicate direction values");

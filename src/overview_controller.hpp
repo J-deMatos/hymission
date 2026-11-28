@@ -591,6 +591,21 @@ class OverviewController {
     // This preview's native draws currently go through the smoke shader (it is
     // fading in place and the effect is available), so its fade alpha is not applied.
     [[nodiscard]] bool         smokeDrawsWindow(const PHLWINDOW& window) const;
+    // The window picked on close: confirmed while closing, predicted during a
+    // closing swipe; null otherwise.
+    [[nodiscard]] PHLWINDOW    closingPickedWindow() const;
+    // How far a close has got (0 open .. 1 closed): the fingers during a swipe,
+    // linear in time during an animation; nullopt when not closing.
+    [[nodiscard]] std::optional<double> closingProgress() const;
+    // pick_easing/pick_overshoot: the picked window's openness on a closing
+    // animation (may pass 0 when it overshoots); nullopt keeps the shared curve.
+    [[nodiscard]] std::optional<double> pickedCloseVisual(const ManagedWindow& window) const;
+    // pick_lift: 0..lift, peaking halfway along the picked window's trip home.
+    [[nodiscard]] double       pickLiftFor(const PHLWINDOW& window) const;
+    // close_others_dim: how far the other on-screen windows step back and dim
+    // mid-close (0..dim, back to 0 as they land).
+    [[nodiscard]] double       closeDipAmount(const ManagedWindow& window) const;
+    [[nodiscard]] Rect         withCloseDip(const ManagedWindow& window, const Rect& rect) const;
     // How far smoke previews have dissolved now: follows a swipe, then advances
     // evenly from there (smokeDissolveProgress).
     [[nodiscard]] double       smokeProgress() const;
