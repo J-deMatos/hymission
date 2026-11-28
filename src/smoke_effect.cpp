@@ -5,6 +5,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
+#include <vector>
 #include <hyprland/src/debug/log/Logger.hpp>
 #include <hyprland/src/output/Monitor.hpp>
 #include <hyprland/src/render/OpenGL.hpp>
@@ -21,6 +23,44 @@ using Render::GL::g_pHyprOpenGL;
 
 bool hyprlandContextCurrent() {
     return g_pHyprOpenGL && eglGetCurrentContext() != EGL_NO_CONTEXT && eglGetCurrentContext() == g_pHyprOpenGL->m_eglContext;
+}
+
+// Four independent channels of tileable 4-octave value noise (8 lattice cells per
+// tile at the base octave), sampled by smoke_shader.hpp instead of computing
+// fractal noise per pixel: a few texture lookups replace ~130 hashes.
+std::vector<uint8_t> smokeNoise(int size) {
+    const auto lattice = [](uint32_t x, uint32_t y, uint32_t salt) {
+        uint32_t h = x * 374761393U + y * 668265263U + salt * 2246822519U;
+        h = (h ^ (h >> 13)) * 1274126177U;
+        return static_cast<float>((h ^ (h >> 16)) & 0xFFFFU) / 65535.0F;
+    };
+    const auto smooth = [](float t) { return t * t * (3.0F - 2.0F * t); };
+    std::vector<uint8_t> pixels(static_cast<std::size_t>(size) * size * 4);
+    for (int y = 0; y < size; ++y) {
+        for (int x = 0; x < size; ++x) {
+            for (uint32_t channel = 0; channel < 4; ++channel) {
+                float value = 0.0F, amplitude = 0.5F, total = 0.0F;
+                for (int octave = 0; octave < 4; ++octave) {
+                    const int   cells = 8 << octave;
+                    const float fx = (x + 0.5F) * cells / size;
+                    const float fy = (y + 0.5F) * cells / size;
+                    const int   ix = static_cast<int>(std::floor(fx));
+                    const int   iy = static_cast<int>(std::floor(fy));
+                    const float ux = smooth(fx - ix), uy = smooth(fy - iy);
+                    const auto  at = [&](int i, int j) {
+                        return lattice(static_cast<uint32_t>((i % cells + cells) % cells), static_cast<uint32_t>((j % cells + cells) % cells), channel * 16 + octave);
+                    };
+                    const float top = at(ix, iy) + (at(ix + 1, iy) - at(ix, iy)) * ux;
+                    const float bottom = at(ix, iy + 1) + (at(ix + 1, iy + 1) - at(ix, iy + 1)) * ux;
+                    value += amplitude * (top + (bottom - top) * uy);
+                    total += amplitude;
+                    amplitude *= 0.5F;
+                }
+                pixels[(static_cast<std::size_t>(y) * size + x) * 4 + channel] = static_cast<uint8_t>(std::lround(std::clamp(value / total, 0.0F, 1.0F) * 255.0F));
+            }
+        }
+    }
+    return pixels;
 }
 
 // Smallest whole-pixel box containing `box`.
@@ -41,7 +81,9 @@ void SmokeEffect::reset() {
         glDeleteProgram(m_program);
     if (m_vao)
         glDeleteVertexArrays(1, &m_vao);
-    m_program = m_vao = 0;
+    if (m_noise)
+        glDeleteTextures(1, &m_noise);
+    m_program = m_vao = m_noise = 0;
     m_uniforms = {};
     m_error.clear();
 }
@@ -76,10 +118,21 @@ bool SmokeEffect::ensureShader() {
             m_program = 0;
         } else {
             glGenVertexArrays(1, &m_vao);
+            constexpr int noiseSize = 256;
+            const auto    noise = smokeNoise(noiseSize);
+            glGenTextures(1, &m_noise);
+            glActiveTexture(GL_TEXTURE0);
+            glBindTexture(GL_TEXTURE_2D, m_noise);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, noiseSize, noiseSize, 0, GL_RGBA, GL_UNSIGNED_BYTE, noise.data());
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
             const auto location = [&](const char* name) { return glGetUniformLocation(m_program, name); };
             m_uniforms = {location("uTexture"), location("uMirror"),    location("uHasMirror"), location("uSize"),     location("uAxisX"), location("uAxisY"),
                           location("uInvX"),    location("uInvY"),      location("uRect"),      location("uSample"),   location("uSampleFB"), location("uProgress"),
-                          location("uSeed"),    location("uRise"),      location("uTurbulence"), location("uDensity"), location("uGrain")};
+                          location("uSeed"),    location("uRise"),      location("uTurbulence"), location("uDensity"), location("uGrain"),
+                          location("uNoise")};
         }
     }
     if (vertex)
@@ -168,17 +221,17 @@ bool SmokeEffect::draw(const PHLMONITOR& monitor, const Params& params, const st
     if (!fb)
         return false;
 
-    // The smoke drifts up to (rise + 0.3 turbulence) window heights above the
-    // window and 0.6 turbulence to either side; the haze reaches a little further.
+    // The smoke drifts up to (rise + 0.2 turbulence) window heights above the
+    // window and 0.4 turbulence to either side; the haze reaches a little further.
     const double     rise = std::clamp(params.rise, 0.0F, 4.0F);
     const double     turbulence = std::clamp(params.turbulence, 0.0F, 4.0F);
     const CBox       output{{}, monitor->m_transformedSize};
-    const double     up = r.h * (rise + 0.3 * turbulence + 0.2);
-    const double     side = r.h * (0.6 * turbulence + 0.2);
-    const double     down = r.h * (0.3 * turbulence + 0.1);
+    const double     up = r.h * (rise + 0.2 * turbulence + 0.1);
+    const double     side = r.h * (0.4 * turbulence + 0.12);
+    const double     down = r.h * (0.2 * turbulence + 0.05);
     const CBox       reach = outwardPixels(CBox{r.x - side, r.y - up, r.w + side * 2, r.h + up + down}).intersection(output);
-    // Room for the window's title, drawn just above it.
-    const double     margin = r.h * 0.25 + 64.0;
+    // Popups and subsurfaces may reach slightly past the window.
+    const double     margin = r.h * 0.1 + 8.0;
     const CBox       sample = outwardPixels(CBox{r.x - margin, r.y - margin, r.w + margin * 2, r.h + margin * 2}).intersection(output);
     const CRegion    outputDamage = state.damage.copy().intersect(reach);
     if (reach.empty() || sample.empty() || outputDamage.empty())
@@ -250,6 +303,9 @@ bool SmokeEffect::draw(const PHLMONITOR& monitor, const Params& params, const st
     glUniform1f(u.turbulence, turbulence);
     glUniform1f(u.density, std::clamp(params.density, 0.0F, 1.0F));
     glUniform1f(u.grain, std::clamp(params.grain, 0.2F, 5.0F));
+    glActiveTexture(GL_TEXTURE2);
+    glBindTexture(GL_TEXTURE_2D, m_noise);
+    glUniform1i(u.noise, 2);
     g_pHyprOpenGL->blend(true);
     g_pHyprOpenGL->setCapStatus(GL_STENCIL_TEST, false);
     outputDamage.forEachRect([&](const auto& rect) {

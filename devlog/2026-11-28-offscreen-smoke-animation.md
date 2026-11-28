@@ -79,3 +79,20 @@ confirmed exit focus while closing and resolveGestureCloseFocus() during a
 closing swipe. Nested check, 3 s close: new options vs defaults land on the
 same final frame; picked window glides in early, titles gone by a third, the
 other window dims and becomes see-through, then lands normal. CTest 18/18.
+
+Performance (same day; the user found it laggy on 2880x1800 at 120 Hz, Intel
+Arc 140T). Nested 2880x1800, 14 hidden windows, 2 s close, each smoke pass
+timed with glFinish fences (includes sync overhead): before, ~16.5 passes per
+frame at 0.95 ms = ~15.6 ms of GPU per frame. A trivial shader gave 0.27 ms
+per pass, so the procedural fractal noise (~130 hashes per pixel) dominated.
+Changes: the noise comes from a 256x256 tileable RGBA texture of four
+4-octave value-noise fields generated once in ensureShader (unit 2; GLState now
+saves three texture units); two inverse-motion iterations instead of three;
+the haze noise is only sampled inside its mask; the reach shrank (side
+0.4 turbulence, up rise + 0.2 turbulence) with calmer sideways swirl; and the
+outline, overview shadow and title are no longer smoked (one pass per window)
+but fade out within the first 40% of the dissolve. After: ~15 passes per frame
+at 0.36 ms = ~5.4 ms per frame. Visual check: all 14 windows dissolve and rise,
+no outline or title left behind. If still too slow, the next step is batching
+all smoking windows into one scratch layer per frame (two framebuffer
+switches per frame instead of two per window).

@@ -32,6 +32,7 @@ uniform float uRise;
 uniform float uTurbulence;
 uniform float uDensity;
 uniform float uGrain;
+uniform sampler2D uNoise;
 layout(location = 0) out vec4 fragColor;
 layout(location = 1) out vec4 mirrorColor;
 
@@ -49,27 +50,11 @@ bool inside(vec2 p, vec4 b) {
     return all(greaterThanEqual(p, b.xy)) && all(lessThan(p, b.xy + b.zw));
 }
 
-// Value noise and 4-octave fractal noise, roughly in [0, 1].
-float hash(vec2 p) {
-    vec3 q = fract(vec3(p.xyx) * 0.1031);
-    q += dot(q, q.yzx + 33.33);
-    return fract((q.x + q.y) * q.z);
-}
-float noise(vec2 p) {
-    vec2 i = floor(p);
-    vec2 f = fract(p);
-    vec2 u = f * f * (3.0 - 2.0 * f);
-    return mix(mix(hash(i), hash(i + vec2(1.0, 0.0)), u.x), mix(hash(i + vec2(0.0, 1.0)), hash(i + vec2(1.0, 1.0)), u.x), u.y);
-}
-float fbm(vec2 p) {
-    float value = 0.0;
-    float amplitude = 0.5;
-    for (int i = 0; i < 4; ++i) {
-        value += amplitude * noise(p);
-        p = mat2(1.6, 1.2, -1.2, 1.6) * p + vec2(11.7, 5.3);
-        amplitude *= 0.5;
-    }
-    return value / 0.9375;
+// Four independent fields of 4-octave fractal noise, roughly in [0, 1], from a
+// precomputed tileable texture (SmokeEffect::ensureShader): one lattice cell per
+// unit of p, eight cells per tile. A lookup instead of 16 hashes per field.
+vec4 fbm4(vec2 p) {
+    return texture(uNoise, p / 8.0);
 }
 
 // Window-local position in window heights: x in [0, w/h], y in [0, 1] downwards.
@@ -80,7 +65,7 @@ vec2 local(vec2 m) {
 // 0 while this spot of the window is intact, 1 once it has turned to smoke.
 float dissolved(vec2 q) {
     // Fractal noise clusters around 0.5; stretch it so the order spans the animation.
-    float n = clamp((fbm(q * (4.0 / uGrain) + uSeed) - 0.5) * 2.4 + 0.5, 0.0, 1.0);
+    float n = clamp((fbm4(q * (4.0 / uGrain) + uSeed).r - 0.5) * 2.4 + 0.5, 0.0, 1.0);
     float order = mix(n, clamp(q.y, 0.0, 1.0), 0.3);
     return clamp((uProgress - order * (1.0 - EDGE)) / EDGE, 0.0, 1.0);
 }
@@ -104,11 +89,11 @@ void main() {
     // sideways by a slowly changing flow field, accelerating as it dissolves.
     // Find the source spot that has moved to this pixel by iterating the inverse.
     vec2 flow = q * (1.5 / uGrain) + vec2(uSeed * 0.37, t * 0.8);
-    vec2 swirl = vec2(fbm(flow), fbm(flow + vec2(5.2, 1.3))) - 0.5;
-    vec2 travel = vec2(swirl.x * 1.2 * uTurbulence, -uRise - swirl.y * 0.6 * uTurbulence) * uRect.w;
+    vec2 swirl = fbm4(flow).gb - 0.5;
+    vec2 travel = vec2(swirl.x * 0.8 * uTurbulence, -uRise - swirl.y * 0.4 * uTurbulence) * uRect.w;
     vec2 source = m;
     float k = 0.0;
-    for (int i = 0; i < 3; ++i) {
+    for (int i = 0; i < 2; ++i) {
         k = dissolved(local(source));
         source = m - travel * k * k;
     }
@@ -119,7 +104,7 @@ void main() {
 
     // Dissolving material greys into smoke, breaks into rising streaks and thins out.
     float grey = smoothstep(0.0, 0.6, k) * 0.8;
-    float streak = smoothstep(0.35, 0.75, fbm(vec2(q.x * 9.0, q.y * 3.0 + t * 2.5) / uGrain + uSeed));
+    float streak = smoothstep(0.35, 0.75, fbm4(vec2(q.x * 9.0, q.y * 3.0 + t * 2.5) / uGrain + uSeed).a);
     float keep = (1.0 - smoothstep(0.15, 1.0, k)) * mix(1.0, streak, smoothstep(0.0, 0.6, k));
     color.rgb = mix(color.rgb, SMOKE * color.a, grey);
     mirror.rgb = mix(mirror.rgb, SMOKE * mirror.a, grey);
@@ -127,11 +112,12 @@ void main() {
     mirror *= keep;
 
     // Haze: a soft grey cloud billowing up from the window, densest mid-way.
-    float across = smoothstep(-0.2, 0.15, q.x) * smoothstep(-0.2, 0.15, uRect.z / uRect.w - q.x);
-    float top = -(uRise * t + 0.15);
-    float along = smoothstep(top, top + 0.35, q.y) * (1.0 - smoothstep(0.75, 1.1, q.y));
-    float cloud = smoothstep(0.4, 0.85, fbm(q * (2.2 / uGrain) + vec2(uSeed + 3.1, t * 1.6)));
-    float haze = clamp(uDensity, 0.0, 1.0) * 0.55 * cloud * across * along * sin(3.14159265 * t);
+    float across = smoothstep(-0.12, 0.15, q.x) * smoothstep(-0.12, 0.15, uRect.z / uRect.w - q.x);
+    float top = -(uRise * t + 0.1);
+    float along = smoothstep(top, top + 0.3, q.y) * (1.0 - smoothstep(0.75, 1.05, q.y));
+    float haze = clamp(uDensity, 0.0, 1.0) * 0.55 * across * along * sin(3.14159265 * t);
+    if (haze > 0.0)
+        haze *= smoothstep(0.4, 0.85, fbm4(q * (2.2 / uGrain) + vec2(uSeed + 3.1, t * 1.6)).a);
 
     fragColor = vec4(SMOKE * haze, haze) + color * (1.0 - haze);
     mirrorColor = uHasMirror ? vec4(SMOKE * haze, haze) + mirror * (1.0 - haze) : fragColor;

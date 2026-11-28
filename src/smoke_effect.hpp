@@ -43,9 +43,10 @@ class SmokeEffect {
     std::vector<Buffer> m_buffers;
     GLuint              m_program = 0;
     GLuint              m_vao = 0;
+    GLuint              m_noise = 0; // precomputed fractal noise for the shader
     struct Uniforms {
         GLint texture = -1, mirror = -1, hasMirror = -1, size = -1, axisX = -1, axisY = -1, invX = -1, invY = -1, rect = -1, sample = -1, sampleFB = -1,
-              progress = -1, seed = -1, rise = -1, turbulence = -1, density = -1, grain = -1;
+              progress = -1, seed = -1, rise = -1, turbulence = -1, density = -1, grain = -1, noise = -1;
     } m_uniforms;
     std::string m_error;
 

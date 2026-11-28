@@ -1161,8 +1161,6 @@ class OverviewController {
     // Set while a smoke layer is drawn into the scratch buffer: the window's nested
     // draws then go there at full opacity and are not smoked again.
     bool                     m_smokeLayerActive = false;
-    // The window whose outline/title smoke layer is being drawn (its fade alpha is skipped).
-    PHLWINDOWREF             m_smokeLayerWindow;
     bool                     m_groupLabelPressLatched = false;
     bool                     m_closeCursorOverride = false;     // forcing the "pointer" cursor while hover
     std::optional<std::size_t> m_pressedStripIndex;

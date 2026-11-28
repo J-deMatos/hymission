@@ -11,13 +11,13 @@ namespace hymission {
 // Hyprland's GL state caches. Restore capabilities/scissor through those APIs.
 // Shared by the plugin's own shader passes (Stage edges, smoke).
 struct GLState {
-    GLint program, vao, activeTexture, texture[2], readFB, drawFB, viewport[4], scissor[4];
+    GLint program, vao, activeTexture, texture[3], readFB, drawFB, viewport[4], scissor[4];
     GLboolean blend, stencil, scissoring;
     GLState() {
         glGetIntegerv(GL_CURRENT_PROGRAM, &program);
         glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &vao);
         glGetIntegerv(GL_ACTIVE_TEXTURE, &activeTexture);
-        for (int i = 0; i < 2; ++i) {
+        for (int i = 0; i < 3; ++i) {
             glActiveTexture(GL_TEXTURE0 + i);
             glGetIntegerv(GL_TEXTURE_BINDING_2D, &texture[i]);
         }
@@ -34,7 +34,7 @@ struct GLState {
         using Render::GL::g_pHyprOpenGL;
         glUseProgram(program);
         glBindVertexArray(vao);
-        for (int i = 0; i < 2; ++i) {
+        for (int i = 0; i < 3; ++i) {
             glActiveTexture(GL_TEXTURE0 + i);
             glBindTexture(GL_TEXTURE_2D, texture[i]);
         }
