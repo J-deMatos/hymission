@@ -787,10 +787,12 @@ Rect fadeInPlaceRect(const Rect& slot, double scale, double drift, double anchor
     return Rect{.x = centerX - width / 2.0, .y = centerY - height / 2.0, .width = width, .height = height};
 }
 
-double smokeDissolveProgress(double visual) {
-    if (!std::isfinite(visual))
+double smokeDissolveProgress(double fromVisual, double toVisual, double timeProgress) {
+    if (!std::isfinite(fromVisual) || !std::isfinite(toVisual) || !std::isfinite(timeProgress))
         return 0.0;
-    return std::cbrt(1.0 - std::clamp(visual, 0.0, 1.0));
+    const double from = std::clamp(fromVisual, 0.0, 1.0);
+    const double to = std::clamp(toVisual, 0.0, 1.0);
+    return 1.0 - (from + (to - from) * std::clamp(timeProgress, 0.0, 1.0));
 }
 
 std::optional<std::string> legacyFullscreenDispatcherArguments(std::string_view mode, std::string_view action) {

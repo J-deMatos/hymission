@@ -223,11 +223,12 @@ struct WorkspaceSwipeProgress {
 // (anchorX, anchorY).
 [[nodiscard]] Rect                       fadeInPlaceRect(const Rect& slot, double scale, double drift, double anchorX, double anchorY);
 // offscreen_animation = "smoke": how far a preview has dissolved (0 intact,
-// 1 gone) at overview openness `visual`. The overview eases its openness
-// cubically (in when closing, out when opening); the cube root undoes that, so
-// the smoke advances at an even pace through an animation instead of bunching
-// up at its end.
-[[nodiscard]] double                     smokeDissolveProgress(double visual);
+// 1 gone) while the overview's openness moves from `fromVisual` to `toVisual`
+// and `timeProgress` (0..1) of that animation has elapsed. Linear in time, so
+// the smoke advances evenly instead of following the cubic easing of the
+// motion, and it starts exactly where a trackpad swipe left it. During a swipe
+// pass the current openness as both ends: the smoke then follows the fingers.
+[[nodiscard]] double                     smokeDissolveProgress(double fromVisual, double toVisual, double timeProgress);
 [[nodiscard]] std::optional<std::string>     legacyFullscreenDispatcherArguments(std::string_view mode, std::string_view action);
 [[nodiscard]] Rect                       lerpRect(const Rect& from, const Rect& to, double t);
 [[nodiscard]] Rect                       gestureIncomingWorkspaceEndpoint(const Rect& live, double renderOffsetX, double renderOffsetY);

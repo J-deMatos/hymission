@@ -47,3 +47,20 @@ Native CShadowPassElement/CInnerGlowPassElement are not matched (owningWindow()
 is protected; previews use OverviewShadowPassElement and the glow is off here).
 Nested check with 1-px borders, shadows and titles: titles break up first with
 the window's top edge; no outline or shadow remains. CTest 18/18.
+
+Follow-up (trackpad): smoke progress was cbrt(1 - openness), which undoes the
+cubic easing of automatic animations but is wrong for a swipe, where openness
+follows the fingers: halfway through a swipe the windows were about 80%
+dissolved, and the smoke jumped when the release animation took over.
+smokeProgress() now uses 1 - openness during a swipe and, for an animation,
+interpolates linearly in time from its start openness to its end
+(smokeDissolveProgress(from, to, timeProgress), unit-tested); a release
+animation starts from the openness the swipe left, so there is no jump.
+Swipe open/close already use the same in-place endpoints as click open/close
+(prepareGestureCloseExitGeometry -> applyOffscreenExitAnimationEndpoints).
+Dead end: injected swipes in the nested session never reached Hyprland's
+gesture matcher, neither through the tiles test plugin's trackpad() (device
+signal) nor through a direct g_pInputManager->onSwipe* variant, with the
+gesture registered after config reloads and with MOD2; raw swipe events did
+reach the event bus. Not pursued further; the swipe path is unverified in a
+compositor and needs a check on a real touchpad.

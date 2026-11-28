@@ -5562,11 +5562,25 @@ bool OverviewController::smokeDrawsWindow(const PHLWINDOW& window) const {
     return managed && managed->fadeInPlace && offscreenSmokeEnabled();
 }
 
+double OverviewController::smokeProgress() const {
+    // Mirrors visualProgress(), but linear in time (see smokeDissolveProgress).
+    if (m_gestureSession.active)
+        return smokeDissolveProgress(m_gestureSession.openness, m_gestureSession.openness, 0.0);
+    switch (m_state.phase) {
+        case Phase::Opening:
+        case Phase::Closing: return smokeDissolveProgress(m_state.animationFromVisual, m_state.animationToVisual, m_state.animationProgress);
+        case Phase::ClosingSettle: return smokeDissolveProgress(m_state.animationFromVisual, m_state.animationFromVisual, 0.0);
+        case Phase::Active: return 0.0;
+        case Phase::Inactive: return 1.0;
+    }
+    return 1.0;
+}
+
 bool OverviewController::drawSmokeLayer(const PHLWINDOW& window, const PHLMONITOR& monitor, const std::function<void(const CRegion&)>& drawLayer) {
     const auto* managed = managedWindowFor(window);
     if (!managed || !monitor)
         return false;
-    const double progress = smokeDissolveProgress(visualProgress());
+    const double progress = smokeProgress();
     if (progress <= 0.001)
         return false; // intact: the native draw is identical and cheaper
     if (progress >= 0.999)

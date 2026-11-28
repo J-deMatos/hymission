@@ -497,10 +497,15 @@ int main() {
         const Rect invalid = fadeInPlaceRect(slot, std::nan(""), std::nan(""), 0.0, 0.0);
         ok &= expect(closeEnough(invalid.width, 360.0) && closeEnough(invalid.centerX(), 300.0), "fade rect should fall back to the defaults for invalid values");
     }
-    ok &= expect(closeEnough(smokeDissolveProgress(1.0), 0.0) && closeEnough(smokeDissolveProgress(0.0), 1.0), "smoke should be intact when open and gone when closed");
-    ok &= expect(closeEnough(smokeDissolveProgress(1.0 - std::pow(0.5, 3.0)), 0.5), "smoke progress should undo the cubic easing");
-    ok &= expect(closeEnough(smokeDissolveProgress(-1.0), 1.0) && closeEnough(smokeDissolveProgress(2.0), 0.0) && closeEnough(smokeDissolveProgress(std::nan("")), 0.0),
-                 "smoke progress should clamp out-of-range openness");
+    ok &= expect(closeEnough(smokeDissolveProgress(1.0, 1.0, 0.0), 0.0) && closeEnough(smokeDissolveProgress(0.0, 0.0, 0.0), 1.0),
+                 "smoke should be intact when open and gone when closed");
+    ok &= expect(closeEnough(smokeDissolveProgress(1.0, 0.0, 0.25), 0.25) && closeEnough(smokeDissolveProgress(0.0, 1.0, 0.25), 0.75),
+                 "smoke should advance linearly in time while closing and opening");
+    ok &= expect(closeEnough(smokeDissolveProgress(0.6, 0.6, 0.0), 0.4) && closeEnough(smokeDissolveProgress(0.6, 0.0, 0.0), 0.4) &&
+                     closeEnough(smokeDissolveProgress(0.6, 0.0, 0.5), 0.7) && closeEnough(smokeDissolveProgress(0.6, 1.0, 1.0), 0.0),
+                 "smoke should follow a swipe and continue from where it was released");
+    ok &= expect(closeEnough(smokeDissolveProgress(2.0, -1.0, 2.0), 1.0) && closeEnough(smokeDissolveProgress(std::nan(""), 0.0, 0.0), 0.0),
+                 "smoke progress should clamp out-of-range values");
     ok &= expect(!parseToggleArguments("reverse,reverse").has_value(), "toggle arguments should reject duplicate direction values");
     ok &= expect(!parseToggleArguments("forceall,").has_value(), "toggle arguments should reject empty trailing values");
     ok &= expect(legacyFullscreenDispatcherArguments("", "") == std::optional<std::string>{"0 toggle"},

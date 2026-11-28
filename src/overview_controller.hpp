@@ -591,6 +591,9 @@ class OverviewController {
     // This preview's native draws currently go through the smoke shader (it is
     // fading in place and the effect is available), so its fade alpha is not applied.
     [[nodiscard]] bool         smokeDrawsWindow(const PHLWINDOW& window) const;
+    // How far smoke previews have dissolved now: follows a swipe, then advances
+    // evenly from there (smokeDissolveProgress).
+    [[nodiscard]] double       smokeProgress() const;
     // Draws one native layer of a smoke preview; false when it was not drawn.
     bool                       drawSmokeLayer(const PHLWINDOW& window, const PHLMONITOR& monitor, const std::function<void(const CRegion&)>& drawLayer);
     // fadeInPlaceRect() with offscreen_fade_scale/offscreen_fade_drift; drifts
